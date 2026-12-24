@@ -1,6 +1,6 @@
 /// H.264/MP4 encoding by streaming raw straight RGBA8 frames into an FFmpeg child process.
 /// All rendering, animation and compositing happen in pure Blood; FFmpeg is only the codec/muxer.
-namespace fframes
+namespace ffrblood
 
 /// Spawn `ffmpeg` reading raw RGBA frames from stdin and writing an H.264 yuv420p MP4.
 /// The caller must write exactly width*height*4 bytes per frame, then call finish_encoding.

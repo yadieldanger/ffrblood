@@ -1,4 +1,4 @@
-# Porting ledger: fframes v1.5.0 -> Blood
+# Porting ledger: upstream fframes v1.5.0 -> ffrblood on Blood
 
 Reference: `dmtrkovalenko/fframes`, crate version `1.5.0`, inspected at commit
 `5a062f9a5ff783ef30f8a47344eb3b45b4df9754` (sparse checkout of `fframes`, `svgr-macro`,
@@ -102,8 +102,8 @@ These modules/crates are real parts of upstream and are **not** silently claimed
 
 Evidence recorded during local validation (Blood `0.0.22`, Windows, 24 Dec 2026). Generated
 outputs and reports live in `out/` on the development machine; `out/`, `.blood/`, and binaries
-are intentionally excluded from the published Git package. All final artifacts came from the
-rebuilt vector-enabled binary:
+are intentionally excluded from the published Git package. All final artifacts come from the
+rebuilt vector-enabled `ffrblood` 0.2.0 binary:
 
 - `blood check`: `ok: check`.
 - `blood test`: `picked=22 passed=22 failed=0 skipped=0 refused=0`. Coverage includes numeric
@@ -111,9 +111,9 @@ rebuilt vector-enabled binary:
   vector text coverage/antialiasing/anchor positioning, clipped long lines, legacy bitmap
   fallback, font registry lookup, bundled-font decoding, composite accented glyphs, RGB8 PNG,
   RGBA8 PNG with partial alpha, and a small full hello-world frame.
-- `blood build`: `ok: built fframes.main -> fframes.exe` (final binary **2,453,504 bytes**,
-  release build, timestamp 24 Dec 2026 15:46:10). The embedded vector fonts add about 399 KB
-  over the earlier 2,054,656-byte bitmap-only binary.
+- `blood build`: `ok: built ffrblood.main -> ffrblood.exe` (final `ffrblood` 0.2.0 binary
+  **2,453,504 bytes**, release build, timestamp 24 Dec 2026 16:42:49). The embedded vector fonts
+  add about 399 KB over the earlier 2,054,656-byte bitmap-only binary.
 - CLI validation (pre-font build, unchanged option parser): odd canvas, zero fps, unknown
   option, unknown command and malformed integer each print a plain error and exit 2 without
   producing an output file.
@@ -129,7 +129,7 @@ rebuilt vector-enabled binary:
   on/off-curve points** matched with **zero mismatches**. The set includes 978 simple glyphs,
   606 composites and 8 empty glyphs. This validates the native sfnt/cmap/hmtx/glyf parser and
   composite decomposition; fontTools is not a build or runtime dependency.
-- CLI `still`: four in-process stills together took 0.326 s wall time, no external process.
+- CLI `still`: four in-process stills together took 0.970 s wall time, no external process.
   `poster.png` (frame 60, 1920x1080) is 41,139 bytes, RGB8 color type 2, non-interlaced;
   `frame0.png` 12,126 bytes and `frame60.png` 12,618 bytes are 640x360 RGB8; `frame60.svg` is
   markup with original `<text>` elements. The translucent raster test emits PNG color type 6
@@ -141,7 +141,7 @@ rebuilt vector-enabled binary:
   antialiased edge coverage. Visual inspection of `poster.png` and `contact-sheet.png` confirms
   shaped glyphs, correct accents/dots/counters and correct frame counters 60 / 2.00.
 - CLI `render`: the final binary rendered the canonical 1920x1080, 30 fps, 30 s `HelloWorld`
-  to `out/hello-world.mp4` (965,124 bytes) in **22.97 s** wall time on the check machine
+  to `out/hello-world.mp4` (965,124 bytes) in **26.38 s** wall time on the check machine
   (`out/render.log`), versus 33.49 s for the older bitmap build. Fonts are parsed once and
   vector paths are reused per frame.
 - `ffprobe -count_frames`: H.264 High, `yuv420p`, 1920x1080, `r_frame_rate=30/1`,

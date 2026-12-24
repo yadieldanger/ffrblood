@@ -1,7 +1,7 @@
 /// CPU raster pipeline: pure-Blood `svg` rasterizer for geometry, vector TrueType outlines
 /// lowered to SVG paths for text, optional legacy bitmap overlay, and PNG export through the
 /// pure-Blood `image` package.
-namespace fframes
+namespace ffrblood
 
 priv fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 priv fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }

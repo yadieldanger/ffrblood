@@ -1,5 +1,5 @@
 /// Port of fframes::time_base, Duration arithmetic and timeline frame addressing.
-namespace fframes
+namespace ffrblood
 
 @derive(Copy, Eq, Show)
 pub struct TimeBase {

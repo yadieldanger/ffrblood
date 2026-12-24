@@ -1,4 +1,4 @@
-namespace fframes
+namespace ffrblood
 
 test "bundled font registry decodes DM Sans metrics and quadratic outlines" {
     let fonts = bundled_fonts()?

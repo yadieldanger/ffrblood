@@ -1,4 +1,4 @@
-namespace fframes
+namespace ffrblood
 
 fn near(a: f64, b: f64, eps: f64) -> bool {
     let d: f64 = a - b

@@ -1,7 +1,7 @@
 /// Port of the upstream hello-world reference film as a reusable native Blood scene.
 /// The canonical 1920x1080 / 30 fps / 30 s film is resolution-independent here: pass any
 /// 16:9 canvas and all geometry, motion, type size and timing scale with it.
-namespace fframes
+namespace ffrblood
 
 pub struct HelloWorld {
     pub slug: str

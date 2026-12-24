@@ -1,6 +1,6 @@
 /// Port of fframes::animation::KeyFramesAnimation without the Rust `timeline!` proc macro.
 /// Blood values are built with `Keyframe.new(from, to, easing).at(sec).lasting(sec)`.
-namespace fframes
+namespace ffrblood
 
 @derive(Copy)
 pub struct Keyframe<T> {

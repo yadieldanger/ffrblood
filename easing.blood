@@ -1,7 +1,7 @@
 /// Port of fframes::animation::cubic_bezier + spring + Easing/AnimationRuntime.
 /// Cubic curve inversion uses the same closed-form Cardano/trigonometric root selection as
 /// upstream's port of bezier-easing; springs use the same closed-form damped oscillator.
-namespace fframes
+namespace ffrblood
 
 @derive(Copy, Show)
 pub enum Easing {

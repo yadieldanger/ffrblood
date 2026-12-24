@@ -1,9 +1,10 @@
-# fframes on Blood
+# ffrblood
 
 Native [Blood](https://github.com/anomalyco/blood) port of the deterministic authoring core of
 [`dmtrkovalenko/fframes`](https://github.com/dmtrkovalenko/fframes) v1.5.0: colors, timeline math,
 easing and springs, keyframe tracks, affine transforms, SVG tree authoring, CPU rasterization
-with real TrueType outlines, PNG stills, and H.264/MP4 video output.
+with real TrueType outlines, PNG stills, and H.264/MP4 video output. First published as
+`fframes` at `v0.1.0`; renamed to `ffrblood` in `v0.2.0`.
 
 The package is ordinary zero-`unsafe`, pure-Blood source. It does not wrap Rust `fframes`, does
 not use FFI, and does not call C for rendering. `ffmpeg` is optional and is spawned only as a
@@ -28,7 +29,7 @@ workspace has been ported. See [`PORTING.md`](PORTING.md) for the module-by-modu
 | `raster.blood` | Pure-Blood `svg` rasterization of geometry **and vector TrueType text**, PNG encoding through `image`; legacy bitmap fallback |
 | `video.blood` | Streaming raw RGBA into an FFmpeg child process for H.264 MP4 |
 | `demo.blood` | Upstream `examples/hello-world` rebuilt as a resolution-independent `HelloWorld` scene |
-| `main.blood` | `fframes` CLI: `render`, `still`, `info`, `help` |
+| `main.blood` | `ffrblood` CLI: `render`, `still`, `info`, `help` |
 | `*_tests.blood` | Native Blood conformance and integration tests |
 | `assets/fonts/` | Original TTF binaries and SIL OFL 1.1 license texts for both embedded fonts |
 
@@ -45,13 +46,13 @@ and `xml`) and `image` (revision `0d07ddcf89721ce27cff19f8a346029fc0f28937`).
 
 ```powershell
 blood build
-.\fframes.exe info
-.\fframes.exe render --width 640 --height 360 --fps 30 --seconds 4 --output out\hello.mp4
-.\fframes.exe still --frame 45 --width 1280 --height 720 --output out\frame.png
-.\fframes.exe still --output out\poster.svg
+.\ffrblood.exe info
+.\ffrblood.exe render --width 640 --height 360 --fps 30 --seconds 4 --output out\hello.mp4
+.\ffrblood.exe still --frame 45 --width 1280 --height 720 --output out\frame.png
+.\ffrblood.exe still --output out\poster.svg
 ```
 
-The built binary location is printed by `blood build`; use `-o fframes.exe` if your toolchain
+The built binary location is printed by `blood build`; use `-o ffrblood.exe` if your toolchain
 places it elsewhere.
 
 `render` options: `--width`, `--height` (even, 2..32768), `--fps`, `--seconds`, `--slug`,
@@ -71,9 +72,8 @@ frames are fed on stdin; no temporary PNG sequence or shell command is involved.
 ## Library
 
 Blood's package manager has no central upload registry. This package is published as a tagged
-public Git repository, which is how `blood pkg add` consumes external packages. The package
-manifest names it `fframes`, while the GitHub repository is `blood-fframes`, so pass
-`--name fframes`.
+public Git repository, which is how `blood pkg add` consumes external packages. The manifest
+package name and the GitHub repository are both `ffrblood`, so no `--name` override is needed.
 
 The bundled CLI declares `Clock`, `Env`, `Fs`, `Process`, and `Stdio`; a consumer must approve
 those direct-dependency capabilities. It must also approve the transitive `image` filesystem
@@ -82,28 +82,28 @@ capability through a grant. Put this in the consumer's `package.blood` first:
 ```blood
 Package {
     name: "my_app"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "my_app.main"
-    grants: [Grant { via: ["fframes", "image"], caps: [.Fs] }]
+    grants: [Grant { via: ["ffrblood", "image"], caps: [.Fs] }]
 }
 ```
 
 Then add the pinned release tag from PowerShell:
 
 ```powershell
-blood pkg add github:yadieldanger/blood-fframes@v0.1.0 --name fframes --caps Clock,Env,Fs,Process,Stdio
-blood pkg why fframes
+blood pkg add github:yadieldanger/ffrblood@v0.2.0 --caps Clock,Env,Fs,Process,Stdio
+blood pkg why ffrblood
 ```
 
 The running Blood `0.0.22` toolchain was used to verify this consumer flow. The package declares
 `image` and `svg` as `.Blood` dependencies; Blood resolves them from its own release repository
 using `package.lock`. No font download or system font lookup is needed.
 
-There are no imports inside the package: every top-level file is in namespace `fframes`, so its
+There are no imports inside the package: every top-level file is in namespace `ffrblood`, so its
 public definitions are directly available there. In a consumer package, depend on this Git package
-and qualify its API with the `fframes` namespace. The example below shows names as they appear
-inside this package. A consumer calls `fframes.Color.hex(...)`, `fframes.SvgDocument.new(...)`,
-`fframes.render_surface(...)`, and so on. You can also copy the package source into a larger Blood
+and qualify its API with the `ffrblood` namespace. The example below shows names as they appear
+inside this package. A consumer calls `ffrblood.Color.hex(...)`, `ffrblood.SvgDocument.new(...)`,
+`ffrblood.render_surface(...)`, and so on. You can also copy the package source into a larger Blood
 workspace instead of consuming it as a dependency.
 
 ```blood

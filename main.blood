@@ -1,6 +1,6 @@
-namespace fframes
+namespace ffrblood
 
-pub const FFRAMES_VERSION: str = "0.1.0"
+pub const FFRBLOOD_VERSION: str = "0.2.0"
 
 @derive(Show)
 enum CliError { Usage { message: str } }
@@ -26,7 +26,7 @@ fn cli_error_text(e: CliError) -> str {
 }
 
 fn usage() -> str {
-    "fframes $FFRAMES_VERSION - native Blood port of fframes\n\nUSAGE\n  fframes render [options]   render built-in hello-world to H.264 MP4\n  fframes still [options]    render one frame to PNG (or .svg with --output)\n  fframes info               report version and native feature set\n  fframes help               show this text\n\nOPTIONS\n  --width N        canvas width in pixels (default 640, even, >= 2)\n  --height N       canvas height in pixels (default 360, even, >= 2)\n  --fps N          frames per second (default 30)\n  --seconds S      film duration for render (default 6)\n  --frame N        absolute frame index for still (default 0)\n  --at S           timestamp in seconds for still (overrides --frame)\n  --slug TEXT      name printed after Hello (default world)\n  -o, --output P   output path (default hello.mp4 / frame.png)\n  --crf N          x264 quality 0..51 (default 20)\n  --preset NAME    x264 preset (default veryfast)\n\nEXAMPLES\n  fframes render --width 640 --height 360 --seconds 4 --output hello.mp4\n  fframes still --frame 90 --width 1280 --height 720 --output frame.png\n  fframes still --output poster.svg\n\nREQUIREMENTS\n  render needs ffmpeg on PATH. still is fully in-process and needs no external tools.\n"
+    "ffrblood $FFRBLOOD_VERSION - native Blood port of upstream fframes\n\nUSAGE\n  ffrblood render [options]   render built-in hello-world to H.264 MP4\n  ffrblood still [options]    render one frame to PNG (or .svg with --output)\n  ffrblood info               report version and native feature set\n  ffrblood help               show this text\n\nOPTIONS\n  --width N        canvas width in pixels (default 640, even, >= 2)\n  --height N       canvas height in pixels (default 360, even, >= 2)\n  --fps N          frames per second (default 30)\n  --seconds S      film duration for render (default 6)\n  --frame N        absolute frame index for still (default 0)\n  --at S           timestamp in seconds for still (overrides --frame)\n  --slug TEXT      name printed after Hello (default world)\n  -o, --output P   output path (default hello.mp4 / frame.png)\n  --crf N          x264 quality 0..51 (default 20)\n  --preset NAME    x264 preset (default veryfast)\n\nEXAMPLES\n  ffrblood render --width 640 --height 360 --seconds 4 --output hello.mp4\n  ffrblood still --frame 90 --width 1280 --height 720 --output frame.png\n  ffrblood still --output poster.svg\n\nREQUIREMENTS\n  render needs ffmpeg on PATH. still is fully in-process and needs no external tools.\n"
 }
 
 fn print_out(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -178,7 +178,7 @@ fn run_still(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { st
 }
 
 fn info_text() -> str {
-    "fframes $FFRAMES_VERSION (Blood native, package fframes)\n\nNative modules (zero unsafe, pure Blood):\n  color      hex/rgb/rgba, SVG strings, f64-channel animation, source-over blending\n  time       seconds_to_frames snapping, Duration arithmetic, timeline TimeSpec ranges\n  easing     cubic-bezier inversion and closed-form damped springs\n  animation  keyframe tracks with holds, explicit ends, loops and springs; Frame\n  transform  SVG transform strings and affine matrices\n  truetype   pure-Blood sfnt/TrueType parser: cmap, advances, simple + composite glyphs, quad paths\n  fonts      embedded DM Sans Medium and JetBrains Mono Regular (SIL OFL 1.1), font registry\n  markup     recursive SVG tree builder, escaping, serializer\n  raster     pkg/svg geometry + vector TrueType text lowered to paths + PNG via pkg/image\n  video      raw RGBA pipe to external ffmpeg for H.264 MP4 muxing\n  demo       canonical fframes hello-world as a reusable scaled scene\n\nExternal tools: ffmpeg only for video encoding. Stills are fully in-process.\nText uses horizontal TrueType advances; kerning/GPOS and complex shaping are not ported.\nUnported upstream surfaces are listed in PORTING.md.\n"
+    "ffrblood $FFRBLOOD_VERSION (Blood native, package ffrblood)\n\nNative modules (zero unsafe, pure Blood):\n  color      hex/rgb/rgba, SVG strings, f64-channel animation, source-over blending\n  time       seconds_to_frames snapping, Duration arithmetic, timeline TimeSpec ranges\n  easing     cubic-bezier inversion and closed-form damped springs\n  animation  keyframe tracks with holds, explicit ends, loops and springs; Frame\n  transform  SVG transform strings and affine matrices\n  truetype   pure-Blood sfnt/TrueType parser: cmap, advances, simple + composite glyphs, quad paths\n  fonts      embedded DM Sans Medium and JetBrains Mono Regular (SIL OFL 1.1), font registry\n  markup     recursive SVG tree builder, escaping, serializer\n  raster     pkg/svg geometry + vector TrueType text lowered to paths + PNG via pkg/image\n  video      raw RGBA pipe to external ffmpeg for H.264 MP4 muxing\n  demo       canonical upstream fframes hello-world as a reusable scaled scene\n\nExternal tools: ffmpeg only for video encoding. Stills are fully in-process.\nText uses horizontal TrueType advances; kerning/GPOS and complex shaping are not ported.\nUnported upstream surfaces are listed in PORTING.md.\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -193,7 +193,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         return 0u8
     }
     if command == "version" || command == "--version" || command == "-V" {
-        print_out("fframes $FFRAMES_VERSION\n")?
+        print_out("ffrblood $FFRBLOOD_VERSION\n")?
         return 0u8
     }
     if command == "info" {

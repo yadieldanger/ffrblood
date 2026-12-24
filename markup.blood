@@ -1,6 +1,6 @@
 /// Native SVG tree and serializer. Replaces upstream's `svgr!` proc macro with plain Blood
 /// builders; the serialized markup targets Blood's pure `svg` rasterizer plus a text overlay.
-namespace fframes
+namespace ffrblood
 
 pub fn fmt_f64(x: f64) -> str {
     let s: str = ""

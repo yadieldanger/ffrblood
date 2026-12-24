@@ -2,7 +2,7 @@
 /// Supports sfnt TrueType fonts with `cmap` format 4, `hmtx` advances, short/long `loca`,
 /// simple `glyf` contours and XY-offset composite glyphs. Outlines are emitted as quadratic
 /// SVG paths; hinting instructions, kerning/GPOS and CFF outlines are intentionally not used.
-namespace fframes
+namespace ffrblood
 
 @derive(Eq, Show)
 pub enum FontError {

@@ -1,6 +1,6 @@
 /// Port of fframes::Color. Eight-bit sRGB with straight alpha.
 /// `@derive(Copy, Eq)` lets colours travel in keyframes and read-only render code.
-namespace fframes
+namespace ffrblood
 
 @derive(Copy, Eq, Show)
 pub struct Color {
