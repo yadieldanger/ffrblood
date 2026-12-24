@@ -71,14 +71,33 @@ frames are fed on stdin; no temporary PNG sequence or shell command is involved.
 ## Library
 
 Blood's package manager has no central upload registry. This package is published as a tagged
-public Git repository, which is how `blood pkg add` consumes external packages:
+public Git repository, which is how `blood pkg add` consumes external packages. The package
+manifest names it `fframes`, while the GitHub repository is `blood-fframes`, so pass
+`--name fframes`.
 
-```powershell
-blood pkg add github:yadieldanger/blood-fframes@v0.1.0
+The bundled CLI declares `Clock`, `Env`, `Fs`, `Process`, and `Stdio`; a consumer must approve
+those direct-dependency capabilities. It must also approve the transitive `image` filesystem
+capability through a grant. Put this in the consumer's `package.blood` first:
+
+```blood
+Package {
+    name: "my_app"
+    version: "0.1.0"
+    entry: "my_app.main"
+    grants: [Grant { via: ["fframes", "image"], caps: [.Fs] }]
+}
 ```
 
-The package declares `image` and `svg` as `.Blood` dependencies; Blood resolves them from its own
-release repository using `package.lock`. No font download or system font lookup is needed.
+Then add the pinned release tag from PowerShell:
+
+```powershell
+blood pkg add github:yadieldanger/blood-fframes@v0.1.0 --name fframes --caps Clock,Env,Fs,Process,Stdio
+blood pkg why fframes
+```
+
+The running Blood `0.0.22` toolchain was used to verify this consumer flow. The package declares
+`image` and `svg` as `.Blood` dependencies; Blood resolves them from its own release repository
+using `package.lock`. No font download or system font lookup is needed.
 
 There are no imports inside the package: every top-level file is in namespace `fframes`, so its
 public definitions are directly available there. In a consumer package, depend on this Git package
