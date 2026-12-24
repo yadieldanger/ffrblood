@@ -1,0 +1,239 @@
+namespace fframes
+
+fn close_enough(a: f64, b: f64, eps: f64) -> bool {
+    let d: f64 = a - b
+    (if d < 0.0f64 { -d } else { d }) <= eps
+}
+
+test "color animation works in f64 channels and truncates bytes" {
+    let from = Color { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+    let to = Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+    let mid = interpolate_color(from, to, 0.5f32)
+    assert mid.r == 127u8 && mid.g == 127u8 && mid.b == 127u8 && mid.a == 127u8
+    assert Color.white().is_opaque() && !Color.white().is_transparent()
+    assert Color.transparent().is_transparent()
+    let key = Color.chroma_key()
+    assert key.r == 0u8 && key.g == 177u8 && key.b == 64u8 && key.a == 0u8
+    assert Color.white().with_alpha(17u8).a == 17u8
+    assert Color.black().to_svg_string() == "rgb(0, 0, 0)"
+}
+
+test "springs solve closed form and runtime dispatches easing kinds" {
+    let spring = Spring.new(1.0f32, 100.0f32, 10.0f32)
+    assert close_enough(spring.solve(0.0f32).to_f64(), 0.0f64, 1e-6f64)
+    let at_peak = spring.solve(0.36f32)
+    assert at_peak > 1.0f32
+    assert close_enough(spring.solve(10.0f32).to_f64(), 1.0f64, 1e-4f64)
+    let crit = Spring.new(1.0f32, 100.0f32, 20.0f32)
+    assert close_enough(crit.solve(0.0f32).to_f64(), 0.0f64, 1e-6f64)
+    assert crit.solve(0.1f32) > 0.0f32 && crit.solve(0.1f32) < 1.0f32
+    let lin = Runtime.new(2.0f32, Easing.Linear)
+    assert lin.get_duration() == 2.0f32
+    assert close_enough(lin.solve(0.5f32).to_f64(), 0.25f64, 1e-7f64)
+    assert Runtime.new(4.0f32, Easing.Spring { mass: 1.0f32, stiffness: 100.0f32, damping: 10.0f32 }).get_duration() <= 4.0f32
+    assert ease(Easing.EaseIn, 0.1f32) < 0.1f32
+    assert ease(Easing.EaseOut, 0.9f32) > 0.9f32
+}
+
+test "unsorted keyframes, explicit end, default next start and missing last end" {
+    let ks: Vec<Keyframe<f64>> = Vec.new()
+    // Deliberately inserted out of order. Last keyframe has no explicit end: upstream still
+    // reports final_value = its to, while total_duration ends at its start.
+    ks.push(Keyframe.new(10.0f64, 20.0f64, Easing.Linear).at(5.0f32))
+    ks.push(Keyframe.new(0.0f64, 10.0f64, Easing.Linear).at(1.0f32).lasting(1.0f32))
+    let track = Track.new(mut ks)
+    assert track.total_duration == 4.0f32
+    assert f64_at(track, 0.5f32) == 0.0f64
+    assert close_enough(f64_at(track, 1.0f32), 0.0f64, 1e-6f64)
+    assert close_enough(f64_at(track, 1.5f32), 5.0f64, 1e-5f64)
+    // [2,5) is the inserted static hold at 10; [5,infinity) has no active segment => final 20.
+    assert close_enough(f64_at(track, 2.0f32), 10.0f64, 1e-6f64)
+    assert close_enough(f64_at(track, 4.9f32), 10.0f64, 1e-6f64)
+    assert close_enough(f64_at(track, 5.0f32), 20.0f64, 1e-6f64)
+    assert close_enough(f64_at(track, 99.0f32), 20.0f64, 1e-6f64)
+}
+
+test "f32 and color tracks and one-shot runtime helpers" {
+    let ks: Vec<Keyframe<Color>> = Vec.new()
+    ks.push(Keyframe.new(Color.black(), Color.white(), Easing.Linear).at(0.0f32).ending_at(1.0f32))
+    let colors = Track.new(mut ks)
+    let mid = color_at(colors, 0.5f32)
+    assert mid.r == 127u8 && mid.g == 127u8 && mid.a == 255u8
+    assert color_at_loop(colors, 1.5f32).r == 127u8
+    let fs: Vec<Keyframe<f32>> = Vec.new()
+    fs.push(Keyframe.new(2.0f32, 6.0f32, Easing.Linear).at(1.0f32).lasting(2.0f32))
+    let floats = Track.new(mut fs)
+    assert f32_at(floats, 2.0f32) == 4.0f32
+    assert f32_at(floats, 10.0f32) == 6.0f32
+    let rt = Runtime.new(2.0f32, Easing.Linear)
+    assert animate_runtime_f64(1.0f32, 10.0f64, 20.0f64, rt, 0.5f32) == 10.0f64
+    assert animate_runtime_f64(1.0f32, 10.0f64, 20.0f64, rt, 2.0f32) == 15.0f64
+    assert animate_runtime_f64(1.0f32, 10.0f64, 20.0f64, rt, 4.0f32) == 20.0f64
+}
+
+test "duration trees and frame addressing" {
+    let d = Duration.seconds(1.0f32).add(Duration.frames(30u64))
+    assert d.to_frames(30u64, 0u64)? == 60u64
+    let sub = Duration.frames(10u64).sub(Duration.frames(25u64))
+    assert sub.to_frames(30u64, 0u64)? == 0u64
+    assert Duration.probed(1.5f64).to_frames(30u64, 0u64)? == 45u64
+    assert Duration.auto().to_frames(30u64, 77u64)? == 77u64
+    let f = Frame { index: 15u64, global_index: 45u64, fps: 30u64 }
+    assert f.seconds() == 0.5f32
+    assert f.frame_to_second(30u64) == 1.0f32
+    assert f.second_to_frame(1.5f32) == 45u64
+    assert f.clone_with_scene_offset(30u64).index == 15u64
+    assert f.into_global().index == 45u64
+}
+
+test "timeline index resolves names, offsets and half-open ranges" {
+    let ranges: Vec<NamedRange> = Vec.new()
+    ranges.push(NamedRange { name: "demo::IntroScene", start: 0u64, end: 90u64 })
+    ranges.push(NamedRange { name: "demo::IntroScene", start: 90u64, end: 180u64 })
+    ranges.push(NamedRange { name: "Outro", start: 180u64, end: 300u64 })
+    let ix = TimelineIndex.new(30u64, 300u64, ranges.view_of())
+    assert ix.scenes.len() == 3u64
+    assert ix.scenes[0].name == "IntroScene"
+    let active = ix.scenes_at(90u64)
+    assert active.len() == 1u64 && active[0] == 1u64
+    assert ix.resolve_frame("intro[1]")? == 90u64
+    assert ix.resolve_frame("intro[1]@1s")? == 120u64
+    assert ix.resolve_frame("#2")? == 180u64
+    assert ix.resolve_frame("end")? == 299u64
+    assert ix.resolve_frame("50%")? == 150u64
+    assert ix.resolve_frame("3s")? == 90u64
+    assert ix.resolve_frame("1500ms")? == 45u64
+    let whole = ix.resolve_range("outro")?
+    assert whole.start == 180u64 && whole.end == 300u64
+    let second = ix.resolve_range("intro[1]")?
+    assert second.start == 90u64 && second.end == 180u64
+    let secs = ix.resolve_range("2s..4s")?
+    assert secs.start == 60u64 && secs.end == 120u64
+    let all = ix.resolve_range("all")?
+    assert all.start == 0u64 && all.end == 300u64
+    let point = ix.resolve_range("outro@10")?
+    assert point.start == 190u64 && point.end == 191u64
+    assert ix.resolve_frame("300") is .Err(.OutOfRange { frame: _, duration: _ })
+    assert ix.resolve_range("4s..2s") is .Err(.EmptyRange { start: _, end: _ })
+    assert ix.resolve_frame("missing") is .Err(.UnknownScene { query: _, .. })
+}
+
+test "vector text rasterizes antialiased glyphs and centers a line by measured advance" {
+    let fonts = bundled_fonts()?
+    let label = "Hello world"
+    let measure = fonts.measure("DM Sans", label, 36.0f64)
+    assert measure > 150.0f64 && measure < 190.0f64
+    // Center by font metrics in the document API; the rasterizer must honor the same advance.
+    let centered = SvgNode.text(100.0f64, 52.0f64, label, 36.0f64, Color.white()).with_attr("text-anchor", "middle")
+    let surface = render_surface_with_fonts(SvgDocument.new(200u64, 80u64).background(Color.black()).add(centered), fonts)?
+    let count_full: u64 = 0
+    let count_partial: u64 = 0
+    let xmin: u64 = 999u64
+    let xmax: u64 = 0u64
+    let ymin: u64 = 999u64
+    let ymax: u64 = 0u64
+    for y in 0..80u64 {
+        for x in 0..200u64 {
+            let at: u64 = (y * 200u64 + x) * 4u64
+            let v: u8 = surface.pixels[at]
+            assert v == surface.pixels[at + 1u64] && v == surface.pixels[at + 2u64]
+            assert surface.pixels[at + 3u64] == 255u8
+            if v > 0u8 {
+                if x < xmin { xmin = x }
+                if x > xmax { xmax = x }
+                if y < ymin { ymin = y }
+                if y > ymax { ymax = y }
+                if v == 255u8 { count_full += 1u64 } else { count_partial += 1u64 }
+            }
+        }
+    }
+    // Real glyphs have solid interior coverage plus antialiased edge coverage.
+    assert count_full > 800u64 && count_partial > 80u64
+    // Rasterized ink is horizontally centered within one pixel of x=100.
+    let ink_center_twice: u64 = xmin + xmax
+    let error_twice: u64 = if ink_center_twice > 200u64 { ink_center_twice - 200u64 } else { 200u64 - ink_center_twice }
+    assert error_twice <= 2u64
+    // Baseline is 52 => cap height ~26 px, descender below baseline stays inside the canvas.
+    assert ymin >= 20u64 && ymin <= 30u64 && ymax >= 51u64 && ymax <= 60u64
+    // A line wider than the canvas is clipped, never wraps or paints beyond the right edge.
+    let long = SvgDocument.new(120u64, 64u64).background(Color.black())
+        .add(SvgNode.text(10.0f64, 40.0f64, "A very long vector text line", 28.0f64, Color.white()))
+    let clipped = render_surface_with_fonts(long, fonts)?
+    assert clipped.pixels.len() == 120u64 * 64u64 * 4u64
+    assert fonts.measure("DM Sans", "A very long vector text line", 28.0f64) > 120.0f64
+}
+
+test "legacy bitmap fallback paints glyph cells for explicit non-vector rendering" {
+    let doc = SvgDocument.new(80u64, 32u64).background(Color.black())
+    let text = SvgNode.text(2.0f64, 22.0f64, "A", 24.0f64, Color.white())
+    let surface = render_surface_bitmap(doc.add(text))?
+    // size 24 => glyph cell 2px, advance 16px; baseline 22 => top 6; 'A' has bits 2 and 3 set in row 0.
+    let at: u64 = (6u64 * 80u64 + 6u64) * 4u64
+    assert surface.pixels[at] == 255u8 && surface.pixels[at + 1u64] == 255u8 && surface.pixels[at + 3u64] == 255u8
+    let untouched: u64 = (6u64 * 80u64 + 2u64) * 4u64
+    assert surface.pixels[untouched] == 0u8 && surface.pixels[untouched + 3u64] == 255u8
+    let semantically = SvgDocument.new(100u64, 32u64).add(SvgNode.text(50.0f64, 24.0f64, "A", 20.0f64, Color.white()).with_attr("text-anchor", "middle"))
+    let centered = SvgDocument.new(100u64, 32u64).background(Color.black()).add(SvgNode.text(50.0f64, 24.0f64, "A", 24.0f64, Color.white()).with_attr("text-anchor", "middle"))
+    let moved = SvgDocument.new(100u64, 32u64).background(Color.black()).add(SvgNode.text(42.0f64, 24.0f64, "A", 24.0f64, Color.white()))
+    let c = render_surface_bitmap(centered)?
+    let m = render_surface_bitmap(moved)?
+    assert c.pixels.len() == m.pixels.len()
+    // Legacy advance is 16 px at size 24 => middle anchor coincides with start at x=42.
+    let ci: u64 = (10u64 * 100u64 + 46u64) * 4u64
+    assert c.pixels[ci] == 255u8 && c.pixels[ci] == m.pixels[ci]
+    let xml = semantically.to_markup()
+    assert xml.contains("text-anchor=\"middle\"") && xml.contains(">A</text>")
+    assert semantically.to_raster_xml().contains("<svg") && !semantically.to_raster_xml().contains("<text")
+}
+
+test "hello world tracks and frames match canonical timing" {
+    let bg = hello_background_track()
+    assert bg.total_duration == 30.0f32
+    let first = color_at(bg, 0.0f32)
+    assert first.r == 255u8 && first.g == 255u8 && first.b == 255u8
+    let at_five = color_at(bg, 5.0f32)
+    assert at_five.r == 248u8 && at_five.g == 250u8 && at_five.b == 252u8
+    let last = color_at(bg, 30.0f32)
+    assert last.r == 250u8 && last.g == 245u8 && last.b == 255u8
+    let square = hello_square_track()
+    assert square.total_duration == 10.0f32
+    let at_zero = transform_at(square, 0.0f32)
+    assert at_zero.translate_x == 0.0f64 && at_zero.translate_y == 0.0f64
+    let mid = transform_at(square, 4.0f32)
+    assert close_enough(mid.translate_x, 475.0f64, 1e-3f64) && close_enough(mid.translate_y, 40.0f64, 1e-3f64)
+    let late = transform_at(square, 20.0f32)
+    assert late.translate_x == 1310.0f64 && late.translate_y == 480.0f64
+    let film = HelloWorld.new("blood")
+    let doc = film.frame(Frame.new(60u64, 30u64), 320u64, 160u64)
+    assert doc.width == 320u64 && doc.height == 160u64
+    assert doc.children.len() == 3u64
+    let xml = doc.to_markup()
+    assert xml.contains("Hello blood")
+    assert xml.contains("This frame index: 60, second: 2.00")
+}
+
+test "translucent surfaces encode as RGBA PNG and preserve partial alpha" {
+    let doc = SvgDocument.new(8u64, 8u64)
+        .add(SvgNode.rect(0.0f64, 0.0f64, 8.0f64, 8.0f64, Color { r: 255u8, g: 0u8, b: 0u8, a: 128u8 }))
+    let surface = render_surface(doc)?
+    assert surface.pixels[3u64] == 128u8
+    let png = encode_png(surface)?
+    // PNG IHDR: 8-byte signature + length(4) + type(4) + width(4) + height(4) + depth(1) + color_type(1).
+    assert png[25] == 6u8
+}
+
+test "full hello frame rasterizes at a small native resolution" {
+    let film = HelloWorld.new("blood")
+    let doc = film.frame(Frame.new(30u64, 30u64), 320u64, 180u64)
+    let surface = render_surface(doc)?
+    assert surface.width == 320u64 && surface.height == 180u64
+    assert surface.pixels.len() == 320u64 * 180u64 * 4u64
+    // Sample background near top-left; blue square starts around canonical (400,400) => (66,66).
+    let corner = surface.pixels[0]
+    assert corner > 200u8
+    let blue: u64 = (115u64 * 320u64 + 90u64) * 4u64
+    assert surface.pixels[blue + 2u64] == 255u8
+    let png = encode_png(surface)?
+    assert png.len() > 100u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}

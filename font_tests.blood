@@ -1,0 +1,61 @@
+namespace fframes
+
+test "bundled font registry decodes DM Sans metrics and quadratic outlines" {
+    let fonts = bundled_fonts()?
+    assert fonts.len() == 2u64
+    assert fonts.alias_at(0u64) == "DM Sans"
+    assert fonts.alias_at(1u64) == "JetBrains Mono"
+    let face = FontFace.from_bytes("DM Sans", bundled_font_bytes(0u64))?
+    assert face.units_per_em() == 1000u64
+    assert face.glyph_count() == 424u64
+    assert face.glyph_index(32u32) == 329u64
+    assert face.glyph_index(72u32) == 39u64
+    assert face.advance_units(39u64) == 693u64
+    assert face.advance_units(174u64) == 240u64
+    let contours = face.glyph_contours(39u64)
+    assert contours.len() == 1u64
+    let h: str = face.glyph_path(39u64, 10.0f64, 50.0f64, 0.1f64)
+    assert h.starts_with("M") && h.ends_with("Z")
+    assert h.len() > 100u64
+    assert face.measure("Hello world", 50.0f64) == 262.25f64
+}
+
+test "bundled TrueType faces decode composite accented glyphs and monospaced advances" {
+    let dm = FontFace.from_bytes("DM Sans", bundled_font_bytes(0u64))?
+    // U+00E9 LATIN SMALL LETTER E WITH ACUTE is a composite in DM Sans.
+    let e_acute = dm.glyph_index(233u32)
+    assert e_acute > 0u64
+    assert dm.glyph_contours(e_acute).len() > 2u64
+    let mono = FontFace.from_bytes("JetBrains Mono", bundled_font_bytes(1u64))?
+    assert mono.glyph_count() == 1168u64
+    assert mono.glyph_index(72u32) == 63u64
+    assert mono.advance_units(63u64) == 600u64
+    assert mono.glyph_contours(63u64).len() == 1u64
+    assert mono.glyph_contours(536u64).len() == 3u64
+    assert mono.measure("Hello world", 50.0f64) == 330.0f64
+    assert mono.measure("This frame index: 60, second: 2.00", 24.666f64) > 500.0f64
+}
+
+test "TrueType parser rejects non-sfnt bytes" {
+    let bad: Vec<u8> = [1u8, 2u8, 3u8]
+    let parsed = FontFace.from_bytes("broken", bad)
+    assert parsed is .Err(FontError.InvalidFont { reason: _ })
+}
+
+test "font registry resolves families and shapes through selected faces" {
+    let fonts = bundled_fonts()?
+    assert fonts.find("dm sans") == .Some(0u64)
+    assert fonts.find("Missing") == .None
+    assert fonts.resolve("DM Sans") == .Some(0u64)
+    assert fonts.resolve("monospace") == .Some(1u64)
+    assert fonts.resolve("Courier New, monospace") == .Some(1u64)
+    assert fonts.resolve("unknown") == .Some(0u64)
+    assert fonts.measure("JetBrains Mono", "Hello world", 50.0f64) == 330.0f64
+    assert fonts.measure("DM Sans", "Hello world", 50.0f64) == 262.25f64
+    let outline = fonts.text_path("JetBrains Mono", "H", 10.0f64, 50.0f64, 50.0f64, "start")
+    assert outline.starts_with("M") && outline.ends_with("Z")
+    // Middle anchor moves the same outline left by half the advance (15 px here).
+    let centered = fonts.text_path("JetBrains Mono", "H", 10.0f64, 50.0f64, 50.0f64, "middle")
+    assert centered != outline && centered.starts_with("M")
+}
+

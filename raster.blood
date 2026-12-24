@@ -1,0 +1,246 @@
+/// CPU raster pipeline: pure-Blood `svg` rasterizer for geometry, vector TrueType outlines
+/// lowered to SVG paths for text, optional legacy bitmap overlay, and PNG export through the
+/// pure-Blood `image` package.
+namespace fframes
+
+priv fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn attr_f64(n: SvgNode, name: str, fallback: f64) -> f64 {
+    if n.attr_value(name) is .Some(raw) {
+        return std.num.parse_f64(raw.trim()) ?? fallback
+    }
+    fallback
+}
+
+/// Parse the rgb()/rgba() strings emitted by this package for text fills.
+pub fn parse_css_color(text: str) -> Color {
+    let trimmed = text.trim()
+    if trimmed.starts_with("#") { return Color.hex(trimmed) }
+    let open = trimmed.find("(") catch { std.NotFound { .. } => return Color.transparent() }
+    let close = trimmed.find(")") catch { std.NotFound { .. } => return Color.transparent() }
+    if close <= open { return Color.transparent() }
+    let inner = trimmed[open + 1u64..close].trim()
+    let parts = inner.split(",")
+    if parts.len() < 3u64 { return Color.transparent() }
+    let r = std.num.parse_f64(parts[0].trim()) ?? 0.0f64
+    let g = std.num.parse_f64(parts[1].trim()) ?? 0.0f64
+    let b = std.num.parse_f64(parts[2].trim()) ?? 0.0f64
+    let a: u8 = if parts.len() >= 4u64 {
+        let af = std.num.parse_f64(parts[3].trim()) ?? 1.0f64
+        (af * 255.0f64 + 0.5f64).to_u8()
+    } else { 255u8 }
+    Color { r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a }
+}
+
+/// Coverage-weighted text fill for one solid glyph cell. Geometry is scaled from the 8x8 grid;
+/// dest pixels partially covered by the fractional cell get proportionally lower alpha.
+priv fn fill_cell(mut pixels: [u8], width: u64, height: u64, x0: f64, y0: f64, side: f64, fill: Color, opacity: f64) {
+    let x1: f64 = x0 + side
+    let y1: f64 = y0 + side
+    let xs: i64 = std.f64.floor(x0).to_i64()
+    let xe: i64 = std.f64.ceil(x1).to_i64()
+    let ys: i64 = std.f64.floor(y0).to_i64()
+    let ye: i64 = std.f64.ceil(y1).to_i64()
+    let wi: i64 = width.to_i64()
+    let hi: i64 = height.to_i64()
+    let py: i64 = ys
+    while py < ye {
+        if py >= 0 && py < hi {
+            let cy: f64 = fmax(0.0f64, fmin(y1, py.to_f64() + 1.0f64) - fmax(y0, py.to_f64()))
+            if cy > 0.0f64 {
+                let px: i64 = xs
+                while px < xe {
+                    if px >= 0 && px < wi {
+                        let cx: f64 = fmax(0.0f64, fmin(x1, px.to_f64() + 1.0f64) - fmax(x0, px.to_f64()))
+                        let coverage: f64 = cx * cy
+                        if coverage > 0.0f64 {
+                            let ea: f64 = fill.a.to_f64() * opacity * coverage
+                            if ea >= 0.5f64 {
+                                let a8: u8 = if ea >= 255.0f64 { 255u8 } else { (ea + 0.5f64).to_u8() }
+                                let at: u64 = (py.to_u64() * width + px.to_u64()) * 4u64
+                                let dst = Color { r: pixels[at], g: pixels[at + 1u64], b: pixels[at + 2u64], a: pixels[at + 3u64] }
+                                let src = Color { r: fill.r, g: fill.g, b: fill.b, a: a8 }
+                                let out = blend_pixel(dst, src)
+                                pixels[at] = out.r
+                                pixels[at + 1u64] = out.g
+                                pixels[at + 2u64] = out.b
+                                pixels[at + 3u64] = out.a
+                            }
+                        }
+                    }
+                    px += 1i64
+                }
+            }
+        }
+        py += 1i64
+    }
+}
+
+/// Draw one text node with the built-in monospaced bitmap face. x/y follow SVG text
+/// conventions: y is the baseline, x is the start/middle/end anchor according to text-anchor.
+fn draw_text(n: SvgNode, width: u64, height: u64, mut pixels: [u8]) {
+    let x: f64 = attr_f64(n, "x", 0.0f64)
+    let y: f64 = attr_f64(n, "y", 0.0f64)
+    let size: f64 = attr_f64(n, "font-size", 16.0f64)
+    if size <= 0.0f64 { return }
+    let fill_text: str = n.attr_value("fill") ?? "rgb(255, 255, 255)"
+    let fill = parse_css_color(fill_text)
+    let opacity: f64 = attr_f64(n, "opacity", 1.0f64)
+    let glyph_side: f64 = size / 12.0f64
+    let advance: f64 = glyph_side * 8.0f64
+    let count: u64 = 0
+    for ch in n.text.chars() { if ch >= 0u32 { count += 1u64 } }
+    let anchor: str = n.attr_value("text-anchor") ?? "start"
+    let origin_x: f64 = x
+    if anchor == "middle" { origin_x = x - advance * count.to_f64() / 2.0f64 }
+    else if anchor == "end" { origin_x = x - advance * count.to_f64() }
+    let origin_y: f64 = y - glyph_side * 8.0f64
+    let index: u64 = 0
+    for cp in n.text.chars() {
+        if cp >= 32u32 && cp < 127u32 {
+            let code: u64 = cp.to_u64()
+            for row in 0..8u64 {
+                let bits: u8 = glyph_row(code, row)
+                for col in 0..8u64 {
+                    if ((bits >> col.to_u8()) & 1u8) == 1u8 {
+                        let cx: f64 = origin_x + advance * index.to_f64() + glyph_side * col.to_f64()
+                        let cy: f64 = origin_y + glyph_side * row.to_f64()
+                        fill_cell(mut pixels, width, height, cx, cy, glyph_side, fill, opacity)
+                    }
+                }
+            }
+        }
+        index += 1u64
+    }
+}
+
+fn draw_node_children(n: SvgNode, width: u64, height: u64, mut pixels: [u8]) {
+    for c in n.children {
+        if c.tag == "text" { draw_text(c, width, height, mut pixels) }
+        else if !c.children.is_empty() { draw_node_children(c, width, height, mut pixels) }
+    }
+}
+
+/// Legacy raster path: pure-Blood `svg` for shapes, then the built-in 8x8 bitmap overlay for
+/// every text node. Kept as the fallback when no vector font registry can be used.
+pub fn render_surface_bitmap(doc: SvgDocument) -> svg.Surface fails { svg.Error } {
+    let xml: str = doc.to_raster_xml()
+    let encoded = std.bytes.of_str(xml)
+    let rendered = svg.render(encoded.view_of(), doc.width, doc.height)?
+    if doc.children.len() > 0u64 {
+        draw_all(doc.children, rendered.width, rendered.height, mut rendered.pixels)
+    }
+    rendered
+}
+
+priv fn font_attr_passthrough(name: str) -> bool {
+    name == "opacity" || name == "fill-opacity" || name == "fill-rule" || name == "clip-rule" || name == "transform" || name == "id" || name == "stroke" || name == "stroke-width" || name == "stroke-opacity" || name == "stroke-linecap" || name == "stroke-linejoin" || name == "stroke-miterlimit"
+}
+
+/// Replace a text node with one filled quadratic path shaped by the registry. Font metadata,
+/// positioning attributes and plain text are consumed here and are not copied to the path.
+fn lower_text_to_path(move n: SvgNode, fonts: FontRegistry) -> SvgNode {
+    let family: str = n.attr_value("font-family") ?? "DM Sans"
+    let x: f64 = attr_f64(n, "x", 0.0f64)
+    let y: f64 = attr_f64(n, "y", 0.0f64)
+    let size: f64 = attr_f64(n, "font-size", 16.0f64)
+    let anchor: str = n.attr_value("text-anchor") ?? "start"
+    let d: str = fonts.text_path(family, n.text, x, y, size, anchor)
+    if d.is_empty() { return n }
+    let fill_text: str = n.attr_value("fill") ?? "rgb(255, 255, 255)"
+    let fill: Color = parse_css_color(fill_text)
+    let path = SvgNode.path(d, fill)
+    for pair in n.attrs {
+        if font_attr_passthrough(pair.0) { path = path.with_attr(pair.0, pair.1) }
+    }
+    path
+}
+
+priv fn lower_text_node(move n: SvgNode, fonts: FontRegistry) -> SvgNode {
+    if n.tag == "text" { return lower_text_to_path(move n, fonts) }
+    let out = SvgNode { tag: n.tag.clone(), attrs: n.attrs.clone(), children: Vec.new(), text: n.text.clone() }
+    for c in n.children { out.children.push(lower_text_node(c.clone(), fonts)) }
+    out
+}
+
+fn lower_text_document(doc: SvgDocument, fonts: FontRegistry) -> SvgDocument {
+    let out = SvgDocument { width: doc.width, height: doc.height, background: doc.background, children: Vec.new() }
+    for c in doc.children { out.children.push(lower_text_node(c.clone(), fonts)) }
+    out
+}
+
+/// Rasterize shapes and TrueType text with a caller-owned registry. Build the registry once
+/// (for example with `bundled_fonts()`) and reuse it across frames to avoid re-parsing fonts.
+pub fn render_surface_with_fonts(doc: SvgDocument, fonts: FontRegistry) -> svg.Surface fails { svg.Error } {
+    let vector_doc: SvgDocument = lower_text_document(doc, fonts)
+    let xml: str = vector_doc.to_raster_xml()
+    let encoded = std.bytes.of_str(xml)
+    svg.render(encoded.view_of(), vector_doc.width, vector_doc.height)?
+}
+
+/// Default renderer with both embedded OFL fonts parsed fresh for this call. For animation
+/// loops prefer `render_surface_with_fonts` with a registry built once.
+pub fn render_surface(doc: SvgDocument) -> svg.Surface fails { svg.Error } {
+    let fonts = bundled_fonts() catch { FontError.InvalidFont { .. } => return render_surface_bitmap(doc)? }
+    render_surface_with_fonts(doc, fonts)?
+}
+
+fn draw_all(nodes: Vec<SvgNode>, width: u64, height: u64, mut pixels: [u8]) {
+    for n in nodes {
+        if n.tag == "text" { draw_text(n, width, height, mut pixels) }
+        else if !n.children.is_empty() { draw_node_children(n, width, height, mut pixels) }
+    }
+}
+
+/// Translate the straight RGBA surface into an in-memory 32-bit BI_BITFIELDS BMP so the
+/// pure-Blood image decoder can hand it to png_encode. `image.Image` has private fields.
+pub fn surface_to_bmp(surface: svg.Surface) -> Vec<u8> {
+    let w: u32 = surface.width.to_u32()
+    let h: u32 = surface.height.to_u32()
+    let pixel_bytes: u64 = surface.pixels.len()
+    let total: u64 = pixel_bytes + 122u64
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_byte('B')
+    b.push_byte('M')
+    b.push_u32_le(total.to_u32())
+    b.push_u32_le(0u32)
+    b.push_u32_le(122u32)
+    b.push_u32_le(108u32)
+    b.push_u32_le(w)
+    b.push_u32_le((0x1_0000_0000u64 - h.to_u64()).to_u32())
+    b.push_u16_le(1u16)
+    b.push_u16_le(32u16)
+    b.push_u32_le(3u32)
+    b.push_u32_le(pixel_bytes.to_u32())
+    b.push_u32_le(2835u32)
+    b.push_u32_le(2835u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0x00ff_0000u32)
+    b.push_u32_le(0x0000_ff00u32)
+    b.push_u32_le(0x0000_00ffu32)
+    b.push_u32_le(0xff00_0000u32)
+    b.push_u32_le(0x7352_4742u32)
+    for _ in 0..48u64 { b.push_byte(0u8) }
+    let px = surface.pixels
+    for i in 0..w.to_u64() * h.to_u64() {
+        let at: u64 = i * 4u64
+        b.push_byte(px[at + 2u64])
+        b.push_byte(px[at + 1u64])
+        b.push_byte(px[at])
+        b.push_byte(px[at + 3u64])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encode a raster surface as PNG (RGB8 when fully opaque, otherwise RGBA8).
+pub fn encode_png(surface: svg.Surface) -> Vec<u8> fails { image.Error } {
+    let bmp = surface_to_bmp(surface)
+    let decoded = image.decode(bmp.view_of(), image.Caps.default())?
+    let out = image.png_encode(decoded)?
+    out
+}
+
+/// Convenience: serialize SVG markup (with text elements) for inspection or browser preview.
+pub fn render_markup(doc: SvgDocument) -> str { doc.to_markup() }

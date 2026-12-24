@@ -1,0 +1,101 @@
+namespace fframes
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+    let d: f64 = a - b
+    (if d < 0.0f64 { -d } else { d }) <= eps
+}
+
+test "color hex and display match upstream vectors" {
+    let magenta = Color.hex("#f0f")
+    assert magenta.r == 255u8 && magenta.g == 0u8 && magenta.b == 255u8 && magenta.a == 255u8
+    let short_alpha = Color.hex("#f0f8")
+    assert short_alpha.a == 136u8
+    let long_alpha = Color.hex("#ff00ff80")
+    assert long_alpha.r == 255u8 && long_alpha.g == 0u8 && long_alpha.b == 255u8 && long_alpha.a == 128u8
+    let red_half = Color.rgba(255u8, 0u8, 0u8, 128u8)
+    assert red_half.to_svg_string() == "rgba(255, 0, 0, 0.502)"
+    assert Color.from_u32(0xfffu32).r == 255u8
+    assert Color.from_u32(0x00ff_0000u32).r == 255u8
+}
+
+test "seconds_to_frames snaps f32 noise and handles edge inputs" {
+    assert seconds_to_frames(2.1f32.to_f64(), 30) == 63
+    assert seconds_to_frames(4.2f32.to_f64(), 30) == 126
+    assert seconds_to_frames(1.0332f32.to_f64(), 30) == 30
+    assert seconds_to_frames(1.0334f32.to_f64(), 30) == 31
+    assert seconds_to_frames(0.29f64, 100) == 29
+    assert seconds_to_frames(4.35f64, 100) == 435
+    assert seconds_to_frames(0.998f64, 1) == 0
+    assert seconds_to_frames(0.9995f64, 1) == 1
+    assert seconds_to_frames(-1.0f64, 30) == 0
+    assert seconds_to_frames(1.0f64 / 0.0f64, 30) == std.u64.MAX
+    // round-trip frames through f32 seconds across common rates
+    for fps in [24u64, 25u64, 30u64, 50u64, 60u64, 120u64] {
+        for i in 0..2000u64 {
+            let sec: f32 = i.to_f32() / fps.to_f32()
+            assert seconds_to_frames(sec.to_f64(), fps) == i
+        }
+    }
+}
+
+test "transform strings and matrices match upstream" {
+    let t = Transform.translate(10.0f64, 20.0f64).with_scale(2.0f64, 3.0f64)
+    let m = t.matrix()
+    assert near(m.a, 2.0f64, 1e-12f64) && near(m.d, 3.0f64, 1e-12f64)
+    assert near(m.e, 10.0f64, 1e-12f64) && near(m.f, 20.0f64, 1e-12f64)
+    let combo = Transform.translate(10.0f64, 20.0f64).with_rotate(90.0f64).with_scale(2.0f64, 2.0f64)
+    let pt = combo.matrix().apply(0.0f64, 0.0f64)
+    assert near(pt.0, 10.0f64, 1e-9f64) && near(pt.1, 20.0f64, 1e-9f64)
+    let rot = Transform.rotate_about(30.0f64, 10.0f64, 20.0f64).matrix()
+    assert near(rot.a, 0.8660254037844387f64, 1e-12f64)
+    assert near(rot.b, 0.49999999999999994f64, 1e-12f64)
+    assert near(rot.e, 11.339745962155611f64, 1e-11f64)
+    assert near(rot.f, -2.3205080756887746f64, 1e-11f64)
+    assert Transform.translate(1.5f64, 0.0f64).with_skew(45.0f64, 0.0f64).to_svg_string() == "translate(1.5 0) skewX(45)"
+    assert Transform {}.to_svg_string() == ""
+}
+
+test "cubic bezier presets and linear curves" {
+    let custom = CubicBezier.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let v = custom.solve(0.4996f32)
+    assert near(v.to_f64(), 0.4306f64, 0.0001f64)
+    assert near(CubicBezier.new(0.0f32, 0.0f32, 1.0f32, 1.0f32).solve(0.37f32).to_f64(), 0.37f64, 1e-6f64)
+    assert CubicBezier.ease_in().solve(0.0f32) == 0.0f32
+    assert CubicBezier.ease_in_out().solve(1.0f32) == 1.0f32
+    assert ease(Easing.Linear, 0.25f32) == 0.25f32
+}
+
+test "track holds gaps, truncates and fills final value" {
+    let frames: Vec<Keyframe<f64>> = Vec.new()
+    frames.push(Keyframe.new(0.0f64, 10.0f64, Easing.Linear).at(1.0f32).lasting(2.0f32))
+    frames.push(Keyframe.new(10.0f64, 20.0f64, Easing.Linear).at(5.0f32).ending_at(7.0f32))
+    let track = Track.new(mut frames)
+    assert near(f64_at(track, 0.0f32), 0.0f64, 1e-9f64)
+    assert near(f64_at(track, 0.5f32), 0.0f64, 1e-9f64)
+    assert near(f64_at(track, 2.0f32), 5.0f64, 1e-6f64)
+    assert near(f64_at(track, 4.0f32), 10.0f64, 1e-6f64)
+    assert near(f64_at(track, 6.0f32), 15.0f64, 1e-6f64)
+    assert near(f64_at(track, 10.0f32), 20.0f64, 1e-9f64)
+}
+
+test "rasterizer fills geometry and PNG bridge emits valid signature" {
+    let doc = SvgDocument.new(32u64, 16u64).background(Color.hex("#00ff00"))
+    let red = SvgNode.rect(0.0f64, 0.0f64, 16.0f64, 16.0f64, Color.hex("#ff0000"))
+        .with_opacity(1.0f32)
+    let doc = doc.add(red)
+    let surface = render_surface(doc)?
+    assert surface.width == 32u64 && surface.height == 16u64
+    // straight RGBA: left pixel red, right pixel green
+    assert surface.pixels[0] == 255u8 && surface.pixels[1] == 0u8 && surface.pixels[2] == 0u8 && surface.pixels[3] == 255u8
+    assert surface.pixels[64] == 0u8 && surface.pixels[65] == 255u8 && surface.pixels[66] == 0u8
+    let png = encode_png(surface)?
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}
+
+test "markup escapes text and serializes transformed nodes" {
+    let n = SvgNode.text(10.0f64, 20.0f64, "a < b & c", 16.0f64, Color.white())
+    assert n.attr_value("fill") == .Some("rgb(255, 255, 255)")
+    let xml = SvgDocument.new(100u64, 50u64).add(n).to_markup()
+    assert xml.contains("a &lt; b &amp; c")
+    assert xml.contains("viewBox=\"0 0 100 50\"")
+}

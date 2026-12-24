@@ -1,0 +1,56 @@
+/// H.264/MP4 encoding by streaming raw straight RGBA8 frames into an FFmpeg child process.
+/// All rendering, animation and compositing happen in pure Blood; FFmpeg is only the codec/muxer.
+namespace fframes
+
+/// Spawn `ffmpeg` reading raw RGBA frames from stdin and writing an H.264 yuv420p MP4.
+/// The caller must write exactly width*height*4 bytes per frame, then call finish_encoding.
+pub fn spawn_mp4(width: u64, height: u64, fps: u64, output: str, crf: u32, preset: str)
+    -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "rawvideo")
+    std.sys.arg(mut cmd, "-pixel_format")
+    std.sys.arg(mut cmd, "rgba")
+    std.sys.arg(mut cmd, "-video_size")
+    std.sys.arg(mut cmd, "${width}x${height}")
+    std.sys.arg(mut cmd, "-framerate")
+    std.sys.arg(mut cmd, "${fps}")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, "pipe:0")
+    std.sys.arg(mut cmd, "-an")
+    std.sys.arg(mut cmd, "-c:v")
+    std.sys.arg(mut cmd, "libx264")
+    std.sys.arg(mut cmd, "-preset")
+    std.sys.arg(mut cmd, preset)
+    std.sys.arg(mut cmd, "-crf")
+    std.sys.arg(mut cmd, "${crf}")
+    // 4:2:0 requires even dimensions; the CLI validates canvas size before spawning.
+    std.sys.arg(mut cmd, "-pix_fmt")
+    std.sys.arg(mut cmd, "yuv420p")
+    std.sys.arg(mut cmd, "-r")
+    std.sys.arg(mut cmd, "${fps}")
+    std.sys.arg(mut cmd, "-movflags")
+    std.sys.arg(mut cmd, "+faststart")
+    std.sys.arg(mut cmd, output)
+    std.sys.spawn_stdin(cmd)?
+}
+
+pub fn write_frame(mut encoder: std.sys.PipeChild, pixels: [u8]) needs { std.sys.Process } fails { std.sys.IoError } {
+    encoder.write_all(pixels)?
+}
+
+pub fn finish_encoding(move encoder: std.sys.PipeChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let status = encoder.close_exit()?
+    status
+}
+
+pub fn abort_encoding(move encoder: std.sys.PipeChild) needs { std.sys.Process } {
+    encoder.abort()
+}
+
+/// Human-readable exit status.
+pub fn exit_text(status: std.sys.Exit) -> str { std.text.show(status) }

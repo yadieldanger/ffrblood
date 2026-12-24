@@ -1,0 +1,54 @@
+/// Port of the upstream hello-world reference film as a reusable native Blood scene.
+/// The canonical 1920x1080 / 30 fps / 30 s film is resolution-independent here: pass any
+/// 16:9 canvas and all geometry, motion, type size and timing scale with it.
+namespace fframes
+
+pub struct HelloWorld {
+    pub slug: str
+}
+
+pub fn HelloWorld.new(slug: str) -> HelloWorld { HelloWorld { slug: slug.clone() } }
+pub fn HelloWorld.canonical_fps() -> u64 { 30u64 }
+pub fn HelloWorld.canonical_width() -> u64 { 1920u64 }
+pub fn HelloWorld.canonical_height() -> u64 { 1080u64 }
+pub fn HelloWorld.canonical_seconds() -> f32 { 30.0f32 }
+
+pub fn hello_background_track() -> Track<Color> {
+    let frames: Vec<Keyframe<Color>> = Vec.new()
+    frames.push(Keyframe.new(Color.hex("#fff"), Color.hex("#f8fafc"), Easing.Linear).at(0.0f32))
+    frames.push(Keyframe.new(Color.hex("#f8fafc"), Color.hex("#fff7ed"), Easing.Linear).at(5.0f32))
+    frames.push(Keyframe.new(Color.hex("#fff7ed"), Color.hex("#fef2f2"), Easing.Linear).at(10.0f32))
+    frames.push(Keyframe.new(Color.hex("#fef2f2"), Color.hex("#f7fee7"), Easing.Linear).at(15.0f32))
+    frames.push(Keyframe.new(Color.hex("#f7fee7"), Color.hex("#ecfdf5"), Easing.Linear).at(20.0f32))
+    frames.push(Keyframe.new(Color.hex("#ecfdf5"), Color.hex("#faf5ff"), Easing.Linear).at(25.0f32).ending_at(30.0f32))
+    Track.new(mut frames)
+}
+
+pub fn hello_square_track() -> Track<Transform> {
+    let frames: Vec<Keyframe<Transform>> = Vec.new()
+    frames.push(Keyframe.new(Transform.translate(0.0f64, 0.0f64), Transform.translate(200.0f64, 480.0f64), Easing.Linear).at(0.0f32))
+    frames.push(Keyframe.new(Transform.translate(200.0f64, 480.0f64), Transform.translate(750.0f64, -400.0f64), Easing.Linear).at(2.0f32).ending_at(6.0f32))
+    frames.push(Keyframe.new(Transform.translate(750.0f64, -400.0f64), Transform.translate(1310.0f64, 480.0f64), Easing.Linear).at(6.0f32).ending_at(10.0f32))
+    Track.new(mut frames)
+}
+
+/// Render one frame of the canonical film. `frame` is timeline-global; all coordinates were
+/// authored at 1920x1080 and scale uniformly by width/1920.
+pub fn HelloWorld.frame(film: HelloWorld, frame: Frame, width: u64, height: u64) -> SvgDocument {
+    let seconds: f32 = frame.seconds()
+    let k: f64 = width.to_f64() / 1920.0f64
+    let bg: Color = color_at(hello_background_track(), seconds)
+    let doc = SvgDocument.new(width, height).background(bg)
+    let motion: Transform = transform_at(hello_square_track(), seconds)
+    let square = SvgNode.rect(400.0f64 * k, 400.0f64 * k, 200.0f64 * k, 200.0f64 * k, Color { r: 0u8, g: 0u8, b: 255u8, a: 255u8 })
+        .with_transform(Transform { translate_x: motion.translate_x * k, translate_y: motion.translate_y * k })
+    let doc = doc.add(square)
+    let title: str = "Hello ${film.slug}"
+    let heading = SvgNode.text(99.0f64 * k, 300.0f64 * k, title, 150.0f64 * k, Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 })
+        .with_attr("font-family", "DM Sans")
+    let clock_fmt: str = std.text.fmt_f32_fixed(seconds, 2u64)
+    let counter: str = "This frame index: ${frame.index}, second: $clock_fmt"
+    let info = SvgNode.text(100.0f64 * k, 440.0f64 * k, counter, 74.0f64 * k, Color.hex("#3b5563"))
+        .with_attr("font-family", "JetBrains Mono").with_attr("font-weight", "500")
+    doc.add(heading).add(info)
+}

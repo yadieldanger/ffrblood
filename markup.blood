@@ -1,0 +1,291 @@
+/// Native SVG tree and serializer. Replaces upstream's `svgr!` proc macro with plain Blood
+/// builders; the serialized markup targets Blood's pure `svg` rasterizer plus a text overlay.
+namespace fframes
+
+pub fn fmt_f64(x: f64) -> str {
+    let s: str = ""
+    s.push_f64_shortest(x)
+    if s.ends_with(".0") { s[0..s.len() - 2u64].clone() } else { s }
+}
+
+pub fn escape_xml(text: str) -> str {
+    let out: str = ""
+    for cp in text.chars() {
+        if cp == 38u32 { out.push("&amp;") }
+        else if cp == 60u32 { out.push("&lt;") }
+        else if cp == 62u32 { out.push("&gt;") }
+        else if cp == 34u32 { out.push("&quot;") }
+        else if cp == 39u32 { out.push("&apos;") }
+        else { out.push_char(std.text.Char(cp)) }
+    }
+    out
+}
+/// Generic element node. `tag == "text"` carries `text` and is rasterized by render.blood's
+/// font overlay; every other tag is serialized for the `svg` package.
+pub struct SvgNode {
+    pub tag: str
+    pub attrs: Vec<(str, str)>
+    pub children: Vec<SvgNode>
+    pub text: str
+}
+
+pub fn SvgNode.new(tag: str) -> SvgNode {
+    SvgNode { tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), text: "" }
+}
+
+pub fn SvgNode.with_attr(move n: SvgNode, name: str, value: str) -> SvgNode {
+    let found: bool = false
+    for i in 0..n.attrs.len() {
+        if n.attrs[i].0 == name {
+            n.attrs[i] = (name.clone(), value.clone())
+            found = true
+        }
+    }
+    if !found { n.attrs.push((name.clone(), value.clone())) }
+    n
+}
+
+pub fn SvgNode.with_attrs(move n: SvgNode, move attrs: Vec<(str, str)>) -> SvgNode {
+    for pair in move attrs { n.attrs.push(pair) }
+    n
+}
+
+pub fn SvgNode.with_child(move n: SvgNode, move child: SvgNode) -> SvgNode {
+    n.children.push(child)
+    n
+}
+
+pub fn SvgNode.with_text(move n: SvgNode, content: str) -> SvgNode {
+    n.text = content.clone()
+    n
+}
+
+pub fn SvgNode.attr_value(n: SvgNode, name: str) -> Option<str> {
+    for pair in n.attrs {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn SvgNode.with_fill(move n: SvgNode, color: Color) -> SvgNode {
+    n.with_attr("fill", color.to_svg_string())
+}
+
+pub fn SvgNode.with_stroke(move n: SvgNode, color: Color, width: f64) -> SvgNode {
+    n.with_attr("stroke", color.to_svg_string())
+        .with_attr("stroke-width", fmt_f64(width))
+}
+
+pub fn SvgNode.with_stroke_opacity(move n: SvgNode, opacity: f64) -> SvgNode {
+    n.with_attr("stroke-opacity", fmt_f64(opacity))
+}
+
+pub fn SvgNode.with_opacity(move n: SvgNode, opacity: f32) -> SvgNode {
+    n.with_attr("opacity", fmt_f64(opacity.to_f64()))
+}
+
+pub fn SvgNode.with_transform(move n: SvgNode, t: Transform) -> SvgNode {
+    n.with_attr("transform", t.to_svg_string())
+}
+
+pub fn SvgNode.with_transform_text(move n: SvgNode, value: str) -> SvgNode {
+    n.with_attr("transform", value)
+}
+
+pub fn SvgNode.with_id(move n: SvgNode, id: str) -> SvgNode {
+    n.with_attr("id", id)
+}
+
+pub fn SvgNode.group(move children: Vec<SvgNode>) -> SvgNode {
+    let g = SvgNode.new("g")
+    let out = SvgNode { tag: g.tag, attrs: g.attrs, children: Vec.new(), text: g.text }
+    for c in move children { out.children.push(c) }
+    out
+}
+
+pub fn SvgNode.rect(x: f64, y: f64, width: f64, height: f64, fill: Color) -> SvgNode {
+    SvgNode.new("rect")
+        .with_attr("x", fmt_f64(x)).with_attr("y", fmt_f64(y))
+        .with_attr("width", fmt_f64(width)).with_attr("height", fmt_f64(height))
+        .with_fill(fill)
+}
+
+pub fn SvgNode.rounded_rect(x: f64, y: f64, width: f64, height: f64, rx: f64, fill: Color) -> SvgNode {
+    SvgNode.rect(x, y, width, height, fill).with_attr("rx", fmt_f64(rx)).with_attr("ry", fmt_f64(rx))
+}
+
+pub fn SvgNode.circle(cx: f64, cy: f64, radius: f64, fill: Color) -> SvgNode {
+    SvgNode.new("circle")
+        .with_attr("cx", fmt_f64(cx)).with_attr("cy", fmt_f64(cy)).with_attr("r", fmt_f64(radius))
+        .with_fill(fill)
+}
+
+pub fn SvgNode.ellipse(cx: f64, cy: f64, rx: f64, ry: f64, fill: Color) -> SvgNode {
+    SvgNode.new("ellipse")
+        .with_attr("cx", fmt_f64(cx)).with_attr("cy", fmt_f64(cy))
+        .with_attr("rx", fmt_f64(rx)).with_attr("ry", fmt_f64(ry)).with_fill(fill)
+}
+
+pub fn SvgNode.line(x1: f64, y1: f64, x2: f64, y2: f64, stroke: Color, width: f64) -> SvgNode {
+    let n = SvgNode.new("line")
+        .with_attr("x1", fmt_f64(x1)).with_attr("y1", fmt_f64(y1))
+        .with_attr("x2", fmt_f64(x2)).with_attr("y2", fmt_f64(y2))
+    n.with_stroke(stroke, width).with_attr("fill", "none")
+}
+
+fn points_string(points: [(f64, f64)]) -> str {
+    let out: str = ""
+    for p in points {
+        if !out.is_empty() { out.push(" ") }
+        out.push(fmt_f64(p.0))
+        out.push(",")
+        out.push(fmt_f64(p.1))
+    }
+    out
+}
+
+pub fn SvgNode.polygon(points: [(f64, f64)], fill: Color) -> SvgNode {
+    SvgNode.new("polygon").with_attr("points", points_string(points)).with_fill(fill)
+}
+
+pub fn SvgNode.polyline(points: [(f64, f64)], stroke: Color, width: f64) -> SvgNode {
+    SvgNode.new("polyline").with_attr("points", points_string(points))
+        .with_stroke(stroke, width).with_attr("fill", "none")
+}
+
+pub fn SvgNode.path(d: str, fill: Color) -> SvgNode {
+    SvgNode.new("path").with_attr("d", d).with_fill(fill)
+}
+
+/// Stroke-only path convenience.
+pub fn SvgNode.outline(d: str, stroke: Color, width: f64) -> SvgNode {
+    SvgNode.new("path").with_attr("d", d).with_stroke(stroke, width).with_attr("fill", "none")
+}
+
+/// Plain text node. `render_surface` selects a registered vector face by `font-family`
+/// (default "DM Sans"); `render_surface_bitmap` is the legacy 8x8 fallback renderer.
+pub fn SvgNode.text(x: f64, y: f64, content: str, size: f64, fill: Color) -> SvgNode {
+    SvgNode.new("text")
+        .with_attr("x", fmt_f64(x)).with_attr("y", fmt_f64(y))
+        .with_attr("font-size", fmt_f64(size)).with_attr("font-family", "DM Sans")
+        .with_fill(fill).with_text(content)
+}
+
+pub fn SvgNode.bold(move n: SvgNode) -> SvgNode { n.with_attr("font-weight", "700") }
+
+pub struct SvgDocument {
+    pub width: u64
+    pub height: u64
+    pub background: Option<Color>
+    pub children: Vec<SvgNode>
+}
+
+pub fn SvgDocument.new(width: u64, height: u64) -> SvgDocument {
+    SvgDocument { width, height, background: .None, children: Vec.new() }
+}
+
+pub fn SvgDocument.background(move doc: SvgDocument, color: Color) -> SvgDocument {
+    doc.background = .Some(color)
+    doc
+}
+
+pub fn SvgDocument.add(move doc: SvgDocument, move node: SvgNode) -> SvgDocument {
+    doc.children.push(node)
+    doc
+}
+
+pub fn SvgDocument.push(mut doc: SvgDocument, move node: SvgNode) {
+    doc.children.push(node)
+}
+
+fn SvgNode.write_attrs(n: SvgNode, mut out: str) {
+    for pair in n.attrs {
+        out.push(" ")
+        out.push(pair.0)
+        out.push("=\"")
+        out.push(escape_xml(pair.1))
+        out.push("\"")
+    }
+}
+
+fn SvgNode.serialize_into(n: SvgNode, mut out: str) {
+    out.push("<")
+    out.push(n.tag)
+    n.write_attrs(mut out)
+    if n.children.is_empty() && n.text.is_empty() {
+        out.push("/>")
+        return
+    }
+    out.push(">")
+    if !n.text.is_empty() { out.push(escape_xml(n.text)) }
+    for c in n.children { c.serialize_into(mut out) }
+    out.push("</")
+    out.push(n.tag)
+    out.push(">")
+}
+
+/// Serialize the complete SVG document (including text elements) as portable markup.
+pub fn SvgDocument.to_markup(doc: SvgDocument) -> str {
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    std.text.push_u64(mut out, doc.width)
+    out.push("\" height=\"")
+    std.text.push_u64(mut out, doc.height)
+    out.push("\" viewBox=\"0 0 ")
+    std.text.push_u64(mut out, doc.width)
+    out.push(" ")
+    std.text.push_u64(mut out, doc.height)
+    out.push("\">")
+    if doc.background is .Some(bg) {
+        let base = SvgNode.rect(0.0f64, 0.0f64, doc.width.to_f64(), doc.height.to_f64(), bg)
+        base.serialize_into(mut out)
+    }
+    for c in doc.children { c.serialize_into(mut out) }
+    out.push("</svg>")
+    out
+}
+
+pub fn SvgDocument.to_bytes(doc: SvgDocument) -> Vec<u8> {
+    std.bytes.of_str(doc.to_markup())
+}
+
+/// Compatibility shell matching upstream's `Svgr` string wrapper.
+pub struct Svgr {
+    pub markup: str
+}
+
+pub fn Svgr.new(move markup: str) -> Svgr { Svgr { markup } }
+pub fn Svgr.empty() -> Svgr { Svgr { markup: "" } }
+pub fn Svgr.push(mut s: Svgr, piece: str) { s.markup.push(piece) }
+
+fn SvgNode.serialize_raster(n: SvgNode, mut out: str) {
+    if n.tag == "text" { return }
+    out.push("<")
+    out.push(n.tag)
+    n.write_attrs(mut out)
+    if n.children.is_empty() {
+        out.push("/>")
+        return
+    }
+    out.push(">")
+    for c in n.children { c.serialize_raster(mut out) }
+    out.push("</")
+    out.push(n.tag)
+    out.push(">")
+}
+
+/// Geometry-only XML handed to `svg.render`; text elements are left for the font overlay.
+pub fn SvgDocument.to_raster_xml(doc: SvgDocument) -> str {
+    let out: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 "
+    std.text.push_u64(mut out, doc.width)
+    out.push(" ")
+    std.text.push_u64(mut out, doc.height)
+    out.push("\">")
+    if doc.background is .Some(bg) {
+        let base = SvgNode.rect(0.0f64, 0.0f64, doc.width.to_f64(), doc.height.to_f64(), bg)
+        base.serialize_raster(mut out)
+    }
+    for c in doc.children { c.serialize_raster(mut out) }
+    out.push("</svg>")
+    out
+}

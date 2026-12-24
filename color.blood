@@ -1,0 +1,132 @@
+/// Port of fframes::Color. Eight-bit sRGB with straight alpha.
+/// `@derive(Copy, Eq)` lets colours travel in keyframes and read-only render code.
+namespace fframes
+
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8 = 255
+}
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color { Color { r, g, b, a: 255 } }
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color { Color { r, g, b, a } }
+pub fn Color.with_alpha(c: Color, a: u8) -> Color { Color { r: c.r, g: c.g, b: c.b, a } }
+pub fn Color.is_transparent(c: Color) -> bool { c.a == 0 }
+pub fn Color.is_opaque(c: Color) -> bool { c.a == 255 }
+
+pub fn Color.black() -> Color { Color { r: 0, g: 0, b: 0, a: 255 } }
+pub fn Color.white() -> Color { Color { r: 255, g: 255, b: 255, a: 255 } }
+pub fn Color.transparent() -> Color { Color { r: 0, g: 0, b: 0, a: 0 } }
+pub fn Color.chroma_key() -> Color { Color { r: 0, g: 177, b: 64, a: 0 } }
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) }
+    else { .None }
+}
+
+/// Upstream's const `Color::hex` accepts #RGB, #RGBA, #RRGGBB, #RRGGBBAA and falls back to
+/// opaque black for other lengths or a missing '#'. Non-hex digits are rejected here rather
+/// than trapping: the returned fallback is opaque black for any malformed input.
+pub fn Color.hex(text: str) -> Color {
+    let b = std.bytes.of_str(text)
+    if b.len() < 4 || b[0] != '#' { return Color.black() }
+    let n: u64 = b.len() - 1
+    if n == 3 || n == 4 {
+        let r = hex_nibble(b[1]) ?? { return Color.black() }
+        let g = hex_nibble(b[2]) ?? { return Color.black() }
+        let bl = hex_nibble(b[3]) ?? { return Color.black() }
+        let a: u8 = if n == 4 { hex_nibble(b[4]) ?? { return Color.black() } } else { 15 }
+        Color { r: r * 17, g: g * 17, b: bl * 17, a: a * 17 }
+    } else if n == 6 || n == 8 {
+        let r0 = hex_nibble(b[1]) ?? { return Color.black() }
+        let r1 = hex_nibble(b[2]) ?? { return Color.black() }
+        let g0 = hex_nibble(b[3]) ?? { return Color.black() }
+        let g1 = hex_nibble(b[4]) ?? { return Color.black() }
+        let b0 = hex_nibble(b[5]) ?? { return Color.black() }
+        let b1 = hex_nibble(b[6]) ?? { return Color.black() }
+        let a: u8 = if n == 8 {
+            let a0 = hex_nibble(b[7]) ?? { return Color.black() }
+            let a1 = hex_nibble(b[8]) ?? { return Color.black() }
+            a0 * 16 + a1
+        } else { 255 }
+        Color { r: r0 * 16 + r1, g: g0 * 16 + g1, b: b0 * 16 + b1, a }
+    } else {
+        Color.black()
+    }
+}
+
+/// Numeric constructor matching `Color::hex_num`: 0xRGB, 0xRGBA, 0xRRGGBB or 0xRRGGBBAA.
+pub fn Color.from_u32(num: u32) -> Color {
+    if num <= 0xfff {
+        let r: u8 = ((num >> 8u32) & 0xfu32).to_u8()
+        let g: u8 = ((num >> 4u32) & 0xfu32).to_u8()
+        let b: u8 = (num & 0xfu32).to_u8()
+        Color { r: r * 17, g: g * 17, b: b * 17, a: 255 }
+    } else if num <= 0xffff {
+        let r: u8 = ((num >> 12u32) & 0xfu32).to_u8()
+        let g: u8 = ((num >> 8u32) & 0xfu32).to_u8()
+        let b: u8 = ((num >> 4u32) & 0xfu32).to_u8()
+        let a: u8 = (num & 0xfu32).to_u8()
+        Color { r: r * 17, g: g * 17, b: b * 17, a: a * 17 }
+    } else if num <= 0xffffff {
+        Color {
+            r: ((num >> 16u32) & 0xffu32).to_u8(),
+            g: ((num >> 8u32) & 0xffu32).to_u8(),
+            b: (num & 0xffu32).to_u8(),
+            a: 255,
+        }
+    } else {
+        Color {
+            r: ((num >> 24u32) & 0xffu32).to_u8(),
+            g: ((num >> 16u32) & 0xffu32).to_u8(),
+            b: ((num >> 8u32) & 0xffu32).to_u8(),
+            a: (num & 0xffu32).to_u8(),
+        }
+    }
+}
+
+/// Componentwise interpolation in f32 with truncating float->u8 casts, like upstream's
+/// Animatable implementation. Overshoot from spring easing clamps at the byte range.
+pub fn interpolate_color(from: Color, to: Color, progress: f32) -> Color {
+    let p: f64 = progress.to_f64()
+    let r: f64 = from.r.to_f64() + (to.r.to_f64() - from.r.to_f64()) * p
+    let g: f64 = from.g.to_f64() + (to.g.to_f64() - from.g.to_f64()) * p
+    let b: f64 = from.b.to_f64() + (to.b.to_f64() - from.b.to_f64()) * p
+    let a: f64 = from.a.to_f64() + (to.a.to_f64() - from.a.to_f64()) * p
+    Color { r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a: a.to_u8() }
+}
+/// Display representation used when a colour is interpolated into an SVG attribute.
+pub fn Color.to_svg_string(c: Color) -> str {
+    if c.a == 255 {
+        "rgb(${c.r}, ${c.g}, ${c.b})"
+    } else {
+        let alpha: f32 = c.a.to_f32() / 255.0f32
+        let a = std.text.fmt_f32_fixed(alpha, 3u64)
+        "rgba(${c.r}, ${c.g}, ${c.b}, $a)"
+    }
+}
+
+/// Alpha composite for RGBA8 surfaces, source-over with straight-alpha output. Used by the
+/// software text overlay and document raster pipeline. Rounding is nearest with ties up.
+pub fn blend_pixel(dst: Color, src: Color) -> Color {
+    if src.a == 0 { return dst }
+    if src.a == 255 { return src }
+    let sa: u64 = src.a.to_u64()
+    let da: u64 = dst.a.to_u64()
+    let out_a: u64 = sa + (da * (255u64 - sa) + 127u64) / 255u64
+    if out_a == 0 { return Color.transparent() }
+    let rn: u64 = src.r.to_u64() * sa * 255u64 + dst.r.to_u64() * da * (255u64 - sa)
+    let gn: u64 = src.g.to_u64() * sa * 255u64 + dst.g.to_u64() * da * (255u64 - sa)
+    let bn: u64 = src.b.to_u64() * sa * 255u64 + dst.b.to_u64() * da * (255u64 - sa)
+    let den: u64 = out_a * 255u64
+    Color {
+        r: ((rn + den / 2u64) / den).to_u8(),
+        g: ((gn + den / 2u64) / den).to_u8(),
+        b: ((bn + den / 2u64) / den).to_u8(),
+        a: out_a.to_u8(),
+    }
+}

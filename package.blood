@@ -1,0 +1,8 @@
+Package {
+    name: "fframes"
+    version: "0.1.0"
+    entry: "fframes.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: [.Fs]
+    deps: [Dep { name: "image", source: .Blood, caps: [.Fs] }, Dep { name: "svg", source: .Blood }]
+}

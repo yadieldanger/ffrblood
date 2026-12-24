@@ -1,0 +1,305 @@
+/// Port of fframes::time_base, Duration arithmetic and timeline frame addressing.
+namespace fframes
+
+@derive(Copy, Eq, Show)
+pub struct TimeBase {
+    pub fps: u64
+    pub sample_rate: u64 = 44100
+}
+
+/// Frame i shows [i/fps, (i+1)/fps). Tolerance snaps values within 0.1% of a frame
+/// (or f32 accumulation noise at large timestamps) forward; negative/NaN -> 0.
+pub fn seconds_to_frames(seconds: f64, fps: u64) -> u64 {
+    let frames: f64 = seconds * fps.to_f64()
+    if frames.is_nan() || frames <= 0.0f64 { return 0 }
+    let noise: f64 = 4.0f64 * 1.1920928955078125e-7f64
+    let tol: f64 = if frames * noise > 0.001f64 { frames * noise } else { 0.001f64 }
+    (frames + tol).to_u64()
+}
+
+pub fn frame_to_seconds(frame: u64, fps: u64) -> f64 {
+    frame.to_f64() / fps.to_f64()
+}
+
+pub fn TimeBase.seconds_to_frames(tb: TimeBase, seconds: f64) -> u64 {
+    seconds_to_frames(seconds, tb.fps)
+}
+
+/// Duration trees mirroring upstream Duration::{Seconds,Frames,Auto,Add,Subtract}.
+/// FromAudio/FromVideo are represented as Probed(seconds) after metadata lookup.
+pub enum Duration {
+    Seconds { seconds: f32 }
+    Frames { frames: u64 }
+    Auto
+    Probed { seconds: f64 }
+    Add { left: Box<Duration>, right: Box<Duration> }
+    Sub { left: Box<Duration>, right: Box<Duration> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DurationError { MissingDurationOrScenes }
+
+pub fn Duration.seconds(seconds: f32) -> Duration { Duration.Seconds { seconds } }
+pub fn Duration.frames(frames: u64) -> Duration { Duration.Frames { frames } }
+pub fn Duration.probed(seconds: f64) -> Duration { Duration.Probed { seconds } }
+pub fn Duration.auto() -> Duration { Duration.Auto }
+
+pub fn Duration.add(move left: Duration, move right: Duration) -> Duration {
+    Duration.Add { left: Box.new(left), right: Box.new(right) }
+}
+
+pub fn Duration.sub(move left: Duration, move right: Duration) -> Duration {
+    Duration.Sub { left: Box.new(left), right: Box.new(right) }
+}
+
+/// Resolve a duration to frames. `audio_auto_frames` is the inferred tail from AudioMap
+/// (0 when there is no audio). Streams (audio/video probes) must be resolved by the caller
+/// into `Probed`, since frame counting has no I/O.
+pub fn Duration.to_frames(move d: Duration, fps: u64, audio_auto_frames: u64) -> u64 fails { DurationError } {
+    match move d {
+        .Seconds { seconds } => seconds_to_frames(seconds.to_f64(), fps),
+        .Frames { frames } => frames,
+        .Probed { seconds } => seconds_to_frames(seconds, fps),
+        .Auto => {
+            if audio_auto_frames == 0 { fail DurationError.MissingDurationOrScenes }
+            audio_auto_frames
+        }
+        .Add { left, right } => {
+            let lv = std.Box.take(mut left)
+            let rv = std.Box.take(mut right)
+            let l = lv.to_frames(fps, audio_auto_frames)?
+            let r = rv.to_frames(fps, audio_auto_frames)?
+            l + r
+        }
+        .Sub { left, right } => {
+            let lv = std.Box.take(mut left)
+            let rv = std.Box.take(mut right)
+            let l = lv.to_frames(fps, audio_auto_frames)?
+            let r = rv.to_frames(fps, audio_auto_frames)?
+            if l > r { l - r } else { 0 }
+        }
+    }
+}
+
+pub fn Duration.total_seconds(move d: Duration, fps: u64, audio_auto_frames: u64) -> f64 fails { DurationError } {
+    let n = d.to_frames(fps, audio_auto_frames)?
+    frame_to_seconds(n, fps)
+}
+
+/// Named half-open frame range (scene timeline / resolved audio track).
+@derive(Eq, Show)
+pub struct NamedRange {
+    pub name: str
+    pub start: u64
+    pub end: u64
+}
+
+pub fn NamedRange.frames(r: NamedRange) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0 }
+}
+
+@derive(Show)
+pub struct TimelineScene {
+    pub index: u64
+    pub name: str
+    pub full_name: str
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Show)
+pub struct TimelineIndex {
+    pub fps: u64
+    pub duration_in_frames: u64
+    pub scenes: Vec<TimelineScene>
+}
+
+@derive(Eq, Show)
+pub enum TimeSpecError {
+    Invalid { spec: str }
+    UnknownScene { query: str }
+    AmbiguousScene { query: str, first: u64, second: u64 }
+    OutOfRange { frame: u64, duration: u64 }
+    EmptyRange { start: u64, end: u64 }
+}
+
+pub fn short_scene_name(name: str) -> str {
+    let no_generics = name.split("<")[0]
+    let parts = no_generics.split("::")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn normalize_scene(s: str) -> str {
+    let lower = s.lower()
+    let cleaned = lower.replace("_", "").replace("-", "").replace(" ", "")
+    if cleaned.ends_with("scene") && cleaned.len() > 5u64 {
+        cleaned[0..cleaned.len() - 5u64].clone()
+    } else { cleaned.clone() }
+}
+
+pub fn TimelineIndex.new(fps: u64, duration_in_frames: u64, ranges: [NamedRange]) -> TimelineIndex {
+    let scenes: Vec<TimelineScene> = Vec.new()
+    let i: u64 = 0
+    while i < ranges.len() {
+        let r = ranges[i]
+        let short = short_scene_name(r.name)
+        scenes.push(TimelineScene { index: i, name: short, full_name: r.name.clone(), start: r.start, end: r.end })
+        i += 1
+    }
+    TimelineIndex { fps, duration_in_frames, scenes }
+}
+
+pub fn TimelineIndex.duration_in_seconds(ix: TimelineIndex) -> f32 {
+    ix.duration_in_frames.to_f32() / ix.fps.to_f32()
+}
+
+/// Returns indices of scenes visible at this frame; overlapping scenes can both be active.
+pub fn TimelineIndex.scenes_at(ix: TimelineIndex, frame: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for s in ix.scenes {
+        if frame >= s.start && frame < s.end { out.push(s.index) }
+    }
+    out
+}
+
+priv fn find_scene_index(ix: TimelineIndex, query: str) -> Result<u64, TimeSpecError> {
+    if query.starts_with("#") {
+        let idx = std.text.parse_u64(query[1..query.len()]) catch { std.Malformed { .. } => return .Err(TimeSpecError.UnknownScene { query: query.clone() }), std.Overflow { .. } => return .Err(TimeSpecError.UnknownScene { query: query.clone() }) }
+        if idx < ix.scenes.len() { return .Ok(idx) }
+        return .Err(TimeSpecError.UnknownScene { query: query.clone() })
+    }
+    let open = query.find("[") catch { std.NotFound { .. } => return find_scene_by_name(ix, query, .None) }
+    if !query.ends_with("]") { return find_scene_by_name(ix, query, .None) }
+    let nth = std.text.parse_u64(query[open + 1u64..query.len() - 1u64]) catch { std.Malformed { .. } => return .Err(TimeSpecError.Invalid { spec: query.clone() }), std.Overflow { .. } => return .Err(TimeSpecError.Invalid { spec: query.clone() }) }
+    find_scene_by_name(ix, query[0..open].clone(), .Some(nth))
+}
+
+priv fn find_scene_by_name(ix: TimelineIndex, name: str, nth: Option<u64>) -> Result<u64, TimeSpecError> {
+    let wanted: str = normalize_scene(name)
+    let matches: Vec<u64> = Vec.new()
+    for s in ix.scenes {
+        if normalize_scene(s.name) == wanted || normalize_scene(s.full_name) == wanted {
+            matches.push(s.index)
+        }
+    }
+    if matches.is_empty() { return .Err(TimeSpecError.UnknownScene { query: name.clone() }) }
+    if nth is .Some(n) {
+        if n < matches.len() { return .Ok(matches[n]) }
+        return .Err(TimeSpecError.UnknownScene { query: name.clone() })
+    }
+    if matches.len() > 1 {
+        return .Err(TimeSpecError.AmbiguousScene { query: name.clone(), first: matches[0], second: matches[1] })
+    }
+    .Ok(matches[0])
+}
+
+@derive(Copy)
+priv enum Side { Start, End }
+
+priv fn parse_offset(spec: str, length: u64, side: Side, fps: u64) -> Option<u64> {
+    let trimmed = spec.trim()
+    if trimmed.ends_with("%") {
+        let fraction = std.num.parse_f64(trimmed[0..trimmed.len() - 1u64].trim()) catch { std.Malformed { .. } => return .None }
+        let raw = std.f64.floor(length.to_f64() * fraction / 100.0f64).to_i64()
+        if raw < 0 { return .Some(0) }
+        let frame = raw.to_u64()
+        let limit = match side {
+            .Start => if length > 0 { length - 1 } else { 0 },
+            .End => length,
+        }
+        return .Some(if frame < limit { frame } else { limit })
+    }
+    if trimmed.ends_with("ms") {
+        let ms = std.num.parse_f64(trimmed[0..trimmed.len() - 2u64].trim()) catch { std.Malformed { .. } => return .None }
+        return .Some(seconds_to_frames(ms / 1000.0f64, fps))
+    }
+    if trimmed.ends_with("s") {
+        let seconds = std.num.parse_f64(trimmed[0..trimmed.len() - 1u64].trim()) catch { std.Malformed { .. } => return .None }
+        return .Some(seconds_to_frames(seconds, fps))
+    }
+    if trimmed.contains(":") {
+        let seconds: f64 = 0.0f64
+        for part in trimmed.split(":") {
+            let n = std.num.parse_f64(part.trim()) catch { std.Malformed { .. } => return .None }
+            seconds = seconds * 60.0f64 + n
+        }
+        return .Some(seconds_to_frames(seconds, fps))
+    }
+    let digits = if trimmed.ends_with("f") { trimmed[0..trimmed.len() - 1u64].clone() } else { trimmed.clone() }
+    let n = std.text.parse_u64(digits) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let f = n
+    if f > length { return .Some(length) }
+    .Some(f)
+}
+
+priv fn resolve_point(ix: TimelineIndex, spec: str, side: Side) -> Result<u64, TimeSpecError> {
+    if spec == "start" { return .Ok(0) }
+    if spec == "end" {
+        return match side {
+            .Start => .Ok(if ix.duration_in_frames > 0 { ix.duration_in_frames - 1 } else { 0 }),
+            .End => .Ok(ix.duration_in_frames),
+        }
+    }
+    if spec.contains("@") {
+        let at = spec.find("@") catch { std.NotFound { .. } => return .Err(TimeSpecError.Invalid { spec: spec.clone() }) }
+        let scene_name = spec[0..at].trim()
+        let offset_spec = spec[at + 1u64..].trim()
+        let idx = find_scene_index(ix, scene_name)?
+        let s = ix.scenes[idx]
+        let length = if s.end > s.start { s.end - s.start } else { 0 }
+        let offset: u64 = if offset_spec == "start" { 0 }
+            else if offset_spec == "end" {
+                match side {
+                    .Start => if length > 0 { length - 1 } else { 0 },
+                    .End => length,
+                }
+            } else {
+                parse_offset(offset_spec, length, side, ix.fps) ?? { return .Err(TimeSpecError.Invalid { spec: spec.clone() }) }
+            }
+        return .Ok(s.start + offset)
+    }
+    if parse_offset(spec, ix.duration_in_frames, side, ix.fps) is .Some(frame) { return .Ok(frame) }
+    let idx = find_scene_index(ix, spec)?
+    let scene = ix.scenes[idx]
+    match side {
+        .Start => .Ok(scene.start),
+        .End => .Ok(scene.end),
+    }
+}
+
+pub fn TimelineIndex.resolve_frame(ix: TimelineIndex, spec: str) -> Result<u64, TimeSpecError> {
+    let frame = resolve_point(ix, spec.trim(), Side.Start)?
+    if frame >= ix.duration_in_frames { return .Err(TimeSpecError.OutOfRange { frame, duration: ix.duration_in_frames }) }
+    .Ok(frame)
+}
+
+pub fn TimelineIndex.resolve_range(ix: TimelineIndex, spec: str) -> Result<NamedRange, TimeSpecError> {
+    let trimmed = spec.trim()
+    let start: u64 = 0
+    let end: u64 = ix.duration_in_frames
+    if trimmed.contains("..") {
+        let p = trimmed.find("..") catch { std.NotFound { .. } => return .Err(TimeSpecError.Invalid { spec: spec.clone() }) }
+        let a = trimmed[0..p].trim()
+        let b = trimmed[p + 2u64..].trim()
+        start = if a.is_empty() { 0 } else { resolve_point(ix, a, Side.Start)? }
+        end = if b.is_empty() { ix.duration_in_frames } else { resolve_point(ix, b, Side.End)? }
+    } else if trimmed == "all" || trimmed == "*" {
+        start = 0
+        end = ix.duration_in_frames
+    } else {
+        let scene_try = find_scene_index(ix, trimmed)
+        if scene_try is .Ok(si) && parse_offset(trimmed, ix.duration_in_frames, Side.Start, ix.fps) is .None && !trimmed.starts_with("#") {
+            let s = ix.scenes[si]
+            start = s.start
+            end = s.end
+        } else {
+            let frame = resolve_point(ix, trimmed, Side.Start)?
+            start = frame
+            end = frame + 1
+        }
+    }
+    let s = if start < ix.duration_in_frames { start } else { ix.duration_in_frames }
+    let e = if end < ix.duration_in_frames { end } else { ix.duration_in_frames }
+    if e <= s { return .Err(TimeSpecError.EmptyRange { start: s, end: e }) }
+    .Ok(NamedRange { name: trimmed, start: s, end: e })
+}

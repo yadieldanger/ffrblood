@@ -1,0 +1,186 @@
+/// Port of fframes::animation::cubic_bezier + spring + Easing/AnimationRuntime.
+/// Cubic curve inversion uses the same closed-form Cardano/trigonometric root selection as
+/// upstream's port of bezier-easing; springs use the same closed-form damped oscillator.
+namespace fframes
+
+@derive(Copy, Show)
+pub enum Easing {
+    Linear
+    EaseIn
+    EaseOut
+    EaseInOut
+    CubicBezier { x1: f32, y1: f32, x2: f32, y2: f32 }
+    Spring { mass: f32, stiffness: f32, damping: f32 }
+}
+
+pub const EASE_IN: Easing = Easing.CubicBezier { x1: 0.42f32, y1: 0.0f32, x2: 1.0f32, y2: 1.0f32 }
+pub const EASE_OUT: Easing = Easing.CubicBezier { x1: 0.0f32, y1: 0.0f32, x2: 0.58f32, y2: 1.0f32 }
+pub const EASE_IN_OUT: Easing = Easing.CubicBezier { x1: 0.42f32, y1: 0.0f32, x2: 0.58f32, y2: 1.0f32 }
+
+@derive(Copy)
+pub struct CubicBezier {
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+}
+
+/// Solves x(t)=((2a*t+3b)*t+3c)*t for t. Ported from gre/bezier-easing via fframes.
+pub fn CubicBezier.new(x1: f32, y1: f32, x2: f32, y2: f32) -> CubicBezier {
+    let lo: f32 = 0.0f32
+    let hi: f32 = 1.0f32
+    let cx1: f32 = if x1 < lo { lo } else if x1 > hi { hi } else if x1.is_nan() { x1 } else { x1 }
+    // Rust f32::clamp propagates NaN; the explicit branches above do the same.
+    let cx2: f32 = if x2 < lo { lo } else if x2 > hi { hi } else { x2 }
+    CubicBezier { x1: cx1, y1, x2: cx2, y2 }
+}
+
+pub fn CubicBezier.ease_in() -> CubicBezier { CubicBezier.new(0.42f32, 0.0f32, 1.0f32, 1.0f32) }
+pub fn CubicBezier.ease_out() -> CubicBezier { CubicBezier.new(0.0f32, 0.0f32, 0.58f32, 1.0f32) }
+pub fn CubicBezier.ease_in_out() -> CubicBezier { CubicBezier.new(0.42f32, 0.0f32, 0.58f32, 1.0f32) }
+
+priv fn solve_t_for_x(x: f64, a: f64, b: f64, c: f64) -> f64 {
+    let sr: f64 = x.sqrt()
+    let cmax: f64 = if c > sr { c } else { sr }
+    let j: f64 = 1.0f64 / cmax
+    let k: f64 = x * j
+    let l: f64 = k * j
+    let s: f64 = c * j
+    let q: f64 = b * l
+    let m: f64 = s * s + q
+    let h: f64 = -s * (s * s + 1.5f64 * q) - a * k * l
+    let d: f64 = h * h - m * m * m
+    let v: f64 = if m == 0.0f64 || d > 1e-12f64 * h * h {
+        let root: f64 = d.sqrt()
+        let inner: f64 = if h < 0.0f64 { h - root } else { h + root }
+        let u: f64 = -std.f64.cbrt(inner)
+        let vv: f64 = u + m / u
+        if vv.is_nan() { 0.0f64 } else { vv }
+    } else {
+        let r: f64 = m.sqrt()
+        let ratio: f64 = -h / (m * r)
+        let clamped: f64 = if ratio < -1.0f64 { -1.0f64 } else if ratio > 1.0f64 { 1.0f64 } else { ratio }
+        let angle: f64 = std.f64.acos(clamped) / 3.0f64
+        2.0f64 * r * std.f64.cos(angle)
+    }
+    let result: f64 = k / (v + s)
+    if result < 1.0f64 { result } else { 1.0f64 }
+}
+
+pub fn CubicBezier.solve(bez: CubicBezier, x: f32) -> f32 {
+    if bez.x1 == bez.y1 && bez.x2 == bez.y2 { return x }
+    if !(x > 0.0f32 && x < 1.0f32) {
+        if x < 0.0f32 { return 0.0f32 }
+        if x > 1.0f32 { return 1.0f32 }
+        return x
+    }
+    let x1: f64 = bez.x1.to_f64()
+    let y1: f64 = bez.y1.to_f64()
+    let x2: f64 = bez.x2.to_f64()
+    let y2: f64 = bez.y2.to_f64()
+    let a: f64 = 0.5f64 * (3.0f64 * x1 - 3.0f64 * x2 + 1.0f64)
+    let b: f64 = x2 - 2.0f64 * x1
+    let t: f64 = solve_t_for_x(x.to_f64(), a, b, x1)
+    let y: f64 = (((3.0f64 * y1 - 3.0f64 * y2 + 1.0f64) * t + 3.0f64 * (y2 - 2.0f64 * y1)) * t + 3.0f64 * y1) * t
+    y.to_f32()
+}
+
+@derive(Copy)
+pub struct Spring {
+    pub m_zeta: f32
+    pub w0: f32
+    pub wd: f32
+    pub a: f32
+    pub b: f32
+}
+
+pub fn Spring.new(mass: f32, stiffness: f32, damping: f32) -> Spring {
+    let m_zeta: f32 = damping / (2.0f32 * std.f32.sqrt(stiffness * mass))
+    let m_w0: f32 = std.f32.sqrt(stiffness / mass)
+    if m_zeta < 1.0f32 {
+        let m_wd: f32 = m_w0 * std.f32.sqrt(1.0f32 - m_zeta * m_zeta)
+        Spring { m_zeta, w0: m_w0, wd: m_wd, a: 1.0f32, b: (m_zeta * m_w0) / m_wd }
+    } else {
+        Spring { m_zeta, w0: m_w0, wd: 0.0f32, a: 1.0f32, b: m_w0 }
+    }
+}
+
+pub fn Spring.solve(spring: Spring, t: f32) -> f32 {
+    let progress: f32 = if spring.m_zeta < 1.0f32 {
+        let decay: f32 = (-t * spring.m_zeta * spring.w0).exp()
+        decay * (spring.a * (spring.wd * t).cos() + spring.b * (spring.wd * t).sin())
+    } else {
+        (spring.a + spring.b * t) * (-t * spring.w0).exp()
+    }
+    1.0f32 - progress
+}
+
+/// Settlement heuristic from anime.js used by fframes. Note its return value is
+/// `elapsed * frame_duration` in upstream; kept verbatim for timeline parity.
+pub fn Spring.duration(spring: Spring) -> f32 {
+    let frame_duration: f32 = 0.166667f32
+    loop (elapsed: f32 = 0.0f32, quiet: u8 = 0u8) {
+        let next_elapsed: f32 = elapsed + frame_duration
+        let next_quiet: u8 = if spring.solve(next_elapsed) == 1.0f32 {
+            if quiet == 255u8 { quiet } else { quiet + 1u8 }
+        } else { 0u8 }
+        if next_quiet >= 128u8 { break next_elapsed * frame_duration }
+        continue(next_elapsed, next_quiet)
+    }
+}
+
+@derive(Copy)
+pub enum Runtime {
+    Static { duration: f32 }
+    Linear { duration: f32 }
+    SpringRuntime { spring: Spring, duration: f32 }
+    CubicBezier { bezier: CubicBezier, duration: f32 }
+}
+
+pub fn Runtime.new(tween_duration: f32, easing: Easing) -> Runtime {
+    match easing {
+        .Linear => Runtime.Linear { duration: tween_duration },
+        .EaseIn => Runtime.CubicBezier { bezier: CubicBezier.ease_in(), duration: tween_duration },
+        .EaseOut => Runtime.CubicBezier { bezier: CubicBezier.ease_out(), duration: tween_duration },
+        .EaseInOut => Runtime.CubicBezier { bezier: CubicBezier.ease_in_out(), duration: tween_duration },
+        .CubicBezier { x1, y1, x2, y2 } => Runtime.CubicBezier {
+            bezier: CubicBezier.new(x1, y1, x2, y2),
+            duration: tween_duration,
+        },
+        .Spring { mass, stiffness, damping } => {
+            let spring = Spring.new(mass, stiffness, damping)
+            let estimated: f32 = spring.duration()
+            Runtime.SpringRuntime { spring, duration: if estimated < tween_duration { estimated } else { tween_duration } }
+        }
+    }
+}
+
+pub fn Runtime.get_duration(rt: Runtime) -> f32 {
+    match rt {
+        .Static { duration } => duration,
+        .Linear { duration } => duration,
+        .SpringRuntime { spring: _, duration } => duration,
+        .CubicBezier { bezier: _, duration } => duration,
+    }
+}
+
+pub fn Runtime.solve(rt: Runtime, t: f32) -> f32 {
+    match rt {
+        .Linear { duration } => t / duration,
+        .Static { duration: _ } => 0.0f32,
+        .SpringRuntime { spring, duration: _ } => spring.solve(t),
+        .CubicBezier { bezier, duration } => bezier.solve(t / duration),
+    }
+}
+
+/// Convenience: evaluate an easing directly over normalized progress (no tween duration).
+pub fn ease(easing: Easing, progress: f32) -> f32 {
+    match easing {
+        .Linear => progress,
+        .EaseIn => CubicBezier.ease_in().solve(progress),
+        .EaseOut => CubicBezier.ease_out().solve(progress),
+        .EaseInOut => CubicBezier.ease_in_out().solve(progress),
+        .CubicBezier { x1, y1, x2, y2 } => CubicBezier.new(x1, y1, x2, y2).solve(progress),
+        .Spring { mass, stiffness, damping } => Spring.new(mass, stiffness, damping).solve(progress),
+    }
+}

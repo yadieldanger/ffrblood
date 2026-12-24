@@ -1,0 +1,211 @@
+/// Port of fframes::Transform (translate -> rotate -> scale -> skewX -> skewY).
+namespace fframes
+
+@derive(Copy)
+pub struct Rotate {
+    pub angle: f64 = 0.0f64
+    pub origin: Option<(f64, f64)> = .None
+}
+
+@derive(Copy, Eq)
+pub struct Scale {
+    pub x: f64 = 1.0f64
+    pub y: f64 = 1.0f64
+}
+
+@derive(Copy)
+pub struct Transform {
+    pub translate_x: f64 = 0.0f64
+    pub translate_y: f64 = 0.0f64
+    pub rotate: Rotate = Rotate {}
+    pub scale: Scale = Scale {}
+    pub skew_x: f64 = 0.0f64
+    pub skew_y: f64 = 0.0f64
+}
+
+@derive(Copy)
+pub struct Matrix {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+pub fn Matrix.identity() -> Matrix { Matrix { a: 1.0f64, b: 0.0f64, c: 0.0f64, d: 1.0f64, e: 0.0f64, f: 0.0f64 } }
+
+/// Same storage order and arithmetic as svgrtypes::Transform multiplication in upstream.
+pub fn Matrix.mul(m1: Matrix, m2: Matrix) -> Matrix {
+    Matrix {
+        a: m1.a * m2.a + m1.c * m2.b,
+        b: m1.b * m2.a + m1.d * m2.b,
+        c: m1.a * m2.c + m1.c * m2.d,
+        d: m1.b * m2.c + m1.d * m2.d,
+        e: m1.a * m2.e + m1.c * m2.f + m1.e,
+        f: m1.b * m2.e + m1.d * m2.f + m1.f,
+    }
+}
+
+/// Matrix * column vector (x, y, 1).
+pub fn Matrix.apply(m: Matrix, x: f64, y: f64) -> (f64, f64) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+pub fn Transform.identity() -> Transform { Transform {} }
+
+pub fn Transform.translate(x: f64, y: f64) -> Transform {
+    Transform { translate_x: x, translate_y: y }
+}
+
+pub fn Transform.rotate(angle: f64) -> Transform {
+    Transform { rotate: Rotate { angle, origin: .None } }
+}
+
+pub fn Transform.rotate_about(angle: f64, ox: f64, oy: f64) -> Transform {
+    Transform { rotate: Rotate { angle, origin: .Some((ox, oy)) } }
+}
+
+pub fn Transform.scale(factor: f64) -> Transform {
+    Transform { scale: Scale { x: factor, y: factor } }
+}
+
+pub fn Transform.scale_xy(x: f64, y: f64) -> Transform {
+    Transform { scale: Scale { x, y } }
+}
+
+pub fn Transform.skew(x: f64, y: f64) -> Transform {
+    Transform { skew_x: x, skew_y: y }
+}
+
+pub fn Transform.with_translate(t: Transform, x: f64, y: f64) -> Transform {
+    Transform { translate_x: x, translate_y: y, ..t }
+}
+
+pub fn Transform.with_rotate(t: Transform, angle: f64) -> Transform {
+    Transform { rotate: Rotate { angle, origin: t.rotate.origin }, ..t }
+}
+
+pub fn Transform.with_rotate_origin(t: Transform, angle: f64, ox: f64, oy: f64) -> Transform {
+    Transform { rotate: Rotate { angle, origin: .Some((ox, oy)) }, ..t }
+}
+
+pub fn Transform.with_scale(t: Transform, x: f64, y: f64) -> Transform {
+    Transform { scale: Scale { x, y }, ..t }
+}
+
+pub fn Transform.with_skew(t: Transform, x: f64, y: f64) -> Transform {
+    Transform { skew_x: x, skew_y: y, ..t }
+}
+
+/// Column-vector affine matrix in exactly upstream's accumulation order.
+pub fn Transform.matrix(t: Transform) -> Matrix {
+    let acc = Matrix.identity()
+    if t.translate_x != 0.0f64 || t.translate_y != 0.0f64 {
+        acc = acc.mul(Matrix { a: 1.0f64, b: 0.0f64, c: 0.0f64, d: 1.0f64, e: t.translate_x, f: t.translate_y })
+    }
+    if t.rotate.angle != 0.0f64 {
+        let rad: f64 = t.rotate.angle * (3.141592653589793f64 / 180.0f64)
+        let cs: f64 = std.f64.cos(rad)
+        let sn: f64 = std.f64.sin(rad)
+        let rot = Matrix { a: cs, b: sn, c: -sn, d: cs, e: 0.0f64, f: 0.0f64 }
+        if t.rotate.origin is .Some((ox, oy)) {
+            acc = acc.mul(Matrix { a: 1.0f64, b: 0.0f64, c: 0.0f64, d: 1.0f64, e: ox, f: oy })
+            acc = acc.mul(rot)
+            acc = acc.mul(Matrix { a: 1.0f64, b: 0.0f64, c: 0.0f64, d: 1.0f64, e: -ox, f: -oy })
+        } else {
+            acc = acc.mul(rot)
+        }
+    }
+    if t.scale.x != 1.0f64 || t.scale.y != 1.0f64 {
+        acc = acc.mul(Matrix { a: t.scale.x, b: 0.0f64, c: 0.0f64, d: t.scale.y, e: 0.0f64, f: 0.0f64 })
+    }
+    if t.skew_x != 0.0f64 {
+        let rad: f64 = t.skew_x * (3.141592653589793f64 / 180.0f64)
+        acc = acc.mul(Matrix { a: 1.0f64, b: 0.0f64, c: std.f64.tan(rad), d: 1.0f64, e: 0.0f64, f: 0.0f64 })
+    }
+    if t.skew_y != 0.0f64 {
+        let rad: f64 = t.skew_y * (3.141592653589793f64 / 180.0f64)
+        acc = acc.mul(Matrix { a: 1.0f64, b: std.f64.tan(rad), c: 0.0f64, d: 1.0f64, e: 0.0f64, f: 0.0f64 })
+    }
+    acc
+}
+
+/// SVG attribute value, e.g. `translate(10 20) rotate(45) scale(2)`.
+priv fn push_coord(mut out: str, x: f64) {
+    let tmp: str = ""
+    tmp.push_f64_shortest(x)
+    if tmp.ends_with(".0") { out.push(tmp[0..tmp.len() - 2u64]) } else { out.push(tmp) }
+}
+
+pub fn Transform.to_svg_string(t: Transform) -> str {
+    let out: str = ""
+    let first: bool = true
+    if t.translate_x != 0.0f64 || t.translate_y != 0.0f64 {
+        out.push("translate(")
+        push_coord(mut out, t.translate_x)
+        out.push(" ")
+        push_coord(mut out, t.translate_y)
+        out.push(")")
+        first = false
+    }
+    if t.rotate.angle != 0.0f64 {
+        if !first { out.push(" ") }
+        first = false
+        out.push("rotate(")
+        push_coord(mut out, t.rotate.angle)
+        if t.rotate.origin is .Some((ox, oy)) {
+            out.push(" ")
+            push_coord(mut out, ox)
+            out.push(" ")
+            push_coord(mut out, oy)
+        }
+        out.push(")")
+    }
+    if t.scale.x != 1.0f64 || t.scale.y != 1.0f64 {
+        if !first { out.push(" ") }
+        first = false
+        out.push("scale(")
+        push_coord(mut out, t.scale.x)
+        if t.scale.x != t.scale.y {
+            out.push(" ")
+            push_coord(mut out, t.scale.y)
+        }
+        out.push(")")
+    }
+    if t.skew_x != 0.0f64 {
+        if !first { out.push(" ") }
+        first = false
+        out.push("skewX(")
+        push_coord(mut out, t.skew_x)
+        out.push(")")
+    }
+    if t.skew_y != 0.0f64 {
+        if !first { out.push(" ") }
+        out.push("skewY(")
+        push_coord(mut out, t.skew_y)
+        out.push(")")
+    }
+    out
+}
+
+/// Animatable interpolation. Progress is narrowed to f64 exactly like upstream;
+/// rotation origin prefers the source pose when both poses define one.
+pub fn interpolate_transform(from: Transform, to: Transform, progress: f32) -> Transform {
+    let p: f64 = progress.to_f64()
+    let origin: Option<(f64, f64)> = if from.rotate.origin is .Some(v) { .Some(v) } else { to.rotate.origin }
+    Transform {
+        translate_x: from.translate_x + (to.translate_x - from.translate_x) * p,
+        translate_y: from.translate_y + (to.translate_y - from.translate_y) * p,
+        rotate: Rotate {
+            angle: from.rotate.angle + (to.rotate.angle - from.rotate.angle) * p,
+            origin,
+        },
+        scale: Scale {
+            x: from.scale.x + (to.scale.x - from.scale.x) * p,
+            y: from.scale.y + (to.scale.y - from.scale.y) * p,
+        },
+        skew_x: from.skew_x + (to.skew_x - from.skew_x) * p,
+        skew_y: from.skew_y + (to.skew_y - from.skew_y) * p,
+    }
+}

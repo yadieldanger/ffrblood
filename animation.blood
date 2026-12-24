@@ -1,0 +1,213 @@
+/// Port of fframes::animation::KeyFramesAnimation without the Rust `timeline!` proc macro.
+/// Blood values are built with `Keyframe.new(from, to, easing).at(sec).lasting(sec)`.
+namespace fframes
+
+@derive(Copy)
+pub struct Keyframe<T> {
+    pub start: f32
+    pub end: Option<f32>
+    pub from: T
+    pub to: T
+    pub easing: Easing
+}
+
+pub fn Keyframe.new<T: Copy>(from: T, to: T, easing: Easing) -> Keyframe<T> {
+    Keyframe { start: 0.0f32, end: .None, from, to, easing }
+}
+
+/// Absolute start time in seconds.
+pub fn Keyframe.at<T: Copy>(k: Keyframe<T>, start: f32) -> Keyframe<T> {
+    Keyframe { start, ..k }
+}
+
+/// Absolute end time in seconds. With no explicit end a tween runs until the next keyframe.
+pub fn Keyframe.ending_at<T: Copy>(k: Keyframe<T>, end: f32) -> Keyframe<T> {
+    Keyframe { end: .Some(end), ..k }
+}
+
+/// Relative tween duration in seconds, stored as absolute end = start + duration.
+pub fn Keyframe.lasting<T: Copy>(k: Keyframe<T>, duration: f32) -> Keyframe<T> {
+    Keyframe { end: .Some(k.start + duration), ..k }
+}
+
+@derive(Copy)
+priv struct Segment<T> {
+    start: f32,
+    end: f32,
+    from: T,
+    to: T,
+    runtime: Runtime,
+}
+
+/// A sorted, gap-filled sequence of tweens. `total_duration` and the trailing
+/// `final_value` follow upstream (the last keyframe's end or start minus the first start).
+pub struct Track<T> {
+    pub total_duration: f32
+    pub final_value: Option<T>
+    segments: Vec<Segment<T>>
+}
+
+pub fn Track.new<T: Copy>(mut keyframes: Vec<Keyframe<T>>) -> Track<T> {
+    if keyframes.is_empty() {
+        return Track { total_duration: 0.0f32, final_value: .None, segments: Vec.new() }
+    }
+    keyframes.sort_by { a, b =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else { .Equal }
+    }
+    let segments: Vec<Segment<T>> = Vec.new()
+    for i in 0..keyframes.len() {
+        let k = match keyframes.get_cloned(i) { .Some(v) => v, .None => continue }
+        let has_next: bool = i + 1u64 < keyframes.len()
+        let next_start: f32 = if has_next { match keyframes.get_cloned(i + 1u64) { .Some(v) => v.start, .None => 0.0f32 } } else { 0.0f32 }
+        let is_spring: bool = match k.easing { .Spring { mass: _, stiffness: _, damping: _ } => true, _ => false }
+        let have_duration: bool = k.end is .Some(_) || has_next || is_spring
+        if have_duration {
+            let tween_duration: f32 = if k.end is .Some(explicit) { explicit - k.start }
+                else if has_next { next_start - k.start }
+                else { std.f32.MAX }
+            let runtime = Runtime.new(tween_duration, k.easing)
+            let stop: f32 = k.start + runtime.get_duration()
+            segments.push(Segment { start: k.start, end: stop, from: k.from, to: k.to, runtime })
+            if has_next && next_start > stop {
+                segments.push(Segment {
+                    start: stop, end: next_start, from: k.to, to: k.to,
+                    runtime: Runtime.Static { duration: next_start - stop },
+                })
+            }
+        }
+    }
+    let first = match keyframes.get_cloned(0) { .Some(v) => v, .None => return Track { total_duration: 0.0f32, final_value: .None, segments: Vec.new() } }
+    if first.start > 0.0f32 {
+        let hold = Segment {
+            start: 0.0f32, end: first.start, from: first.from, to: first.from,
+            runtime: Runtime.Static { duration: first.start },
+        }
+        let with_hold: Vec<Segment<T>> = Vec.with_capacity(segments.len() + 1u64)
+        with_hold.push(hold)
+        for s in move segments { with_hold.push(s) }
+        segments = with_hold
+    }
+    let last = match keyframes.get_cloned(keyframes.len() - 1u64) { .Some(v) => v, .None => return Track { total_duration: 0.0f32, final_value: .None, segments: Vec.new() } }
+    let last_end: f32 = if last.end is .Some(v) { v } else { last.start }
+    Track { total_duration: last_end - first.start, final_value: .Some(last.to), segments }
+}
+
+/// Returns the active segment's endpoints and solved progress. Rust Range::contains is half-open.
+fn sample_progress<T: Copy>(track: Track<T>, seconds: f32) -> Option<(T, T, f32)> {
+    for s in track.segments {
+        if seconds >= s.start && seconds < s.end {
+            let progress: f32 = s.runtime.solve(seconds - s.start)
+            return .Some((s.from, s.to, progress))
+        }
+    }
+    .None
+}
+
+pub fn f64_at(track: Track<f64>, seconds: f32) -> f64 {
+    match sample_progress(track, seconds) {
+        .Some((from, to, progress)) => from + (to - from) * progress.to_f64(),
+        .None => match track.final_value { .Some(v) => v, .None => 0.0f64 },
+    }
+}
+
+pub fn f32_at(track: Track<f32>, seconds: f32) -> f32 {
+    match sample_progress(track, seconds) {
+        .Some((from, to, progress)) => from + (to - from) * progress,
+        .None => match track.final_value { .Some(v) => v, .None => 0.0f32 },
+    }
+}
+
+pub fn color_at(track: Track<Color>, seconds: f32) -> Color {
+    match sample_progress(track, seconds) {
+        .Some((from, to, progress)) => interpolate_color(from, to, progress),
+        .None => match track.final_value { .Some(v) => v, .None => Color.transparent() },
+    }
+}
+
+pub fn transform_at(track: Track<Transform>, seconds: f32) -> Transform {
+    match sample_progress(track, seconds) {
+        .Some((from, to, progress)) => interpolate_transform(from, to, progress),
+        .None => match track.final_value { .Some(v) => v, .None => Transform {} },
+    }
+}
+
+/// Loop time with Rust remainder semantics: seconds = f32(current) % total_duration.
+pub fn f64_at_loop(track: Track<f64>, seconds: f32) -> f64 {
+    let t: f32 = seconds % track.total_duration
+    f64_at(track, t)
+}
+
+pub fn color_at_loop(track: Track<Color>, seconds: f32) -> Color {
+    let t: f32 = seconds % track.total_duration
+    color_at(track, t)
+}
+
+pub fn transform_at_loop(track: Track<Transform>, seconds: f32) -> Transform {
+    let t: f32 = seconds % track.total_duration
+    transform_at(track, t)
+}
+
+/// One-shot animation from `from` to `to`, starting at `on_second`, matching Frame::animate_runtime.
+pub fn animate_runtime_f64(on_second: f32, from: f64, to: f64, runtime: Runtime, current_second: f32) -> f64 {
+    let duration: f32 = runtime.get_duration()
+    if current_second < on_second { return from }
+    if current_second > on_second + duration { return to }
+    let progress: f32 = runtime.solve(current_second - on_second)
+    from + (to - from) * progress.to_f64()
+}
+
+pub fn animate_runtime_f32(on_second: f32, from: f32, to: f32, runtime: Runtime, current_second: f32) -> f32 {
+    let duration: f32 = runtime.get_duration()
+    if current_second < on_second { return from }
+    if current_second > on_second + duration { return to }
+    let progress: f32 = runtime.solve(current_second - on_second)
+    from + (to - from) * progress
+}
+
+pub fn animate_runtime_color(on_second: f32, from: Color, to: Color, runtime: Runtime, current_second: f32) -> Color {
+    let duration: f32 = runtime.get_duration()
+    if current_second < on_second { return from }
+    if current_second > on_second + duration { return to }
+    let progress: f32 = runtime.solve(current_second - on_second)
+    interpolate_color(from, to, progress)
+}
+
+pub fn animate_runtime_transform(on_second: f32, from: Transform, to: Transform, runtime: Runtime, current_second: f32) -> Transform {
+    let duration: f32 = runtime.get_duration()
+    if current_second < on_second { return from }
+    if current_second > on_second + duration { return to }
+    let progress: f32 = runtime.solve(current_second - on_second)
+    interpolate_transform(from, to, progress)
+}
+
+/// Frame addressing from fframes::Frame. Index is scene-local; global_index is timeline-wide.
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub index: u64
+    pub global_index: u64
+    pub fps: u64
+}
+
+pub fn Frame.new(index: u64, fps: u64) -> Frame { Frame { index, global_index: index, fps } }
+
+/// f32 division, identical to Frame::seconds: index as f32 / fps as f32.
+pub fn Frame.seconds(f: Frame) -> f32 {
+    // u64 -> f32 is saturating like Rust `as f32` for large indices.
+    f.index.to_f32() / f.fps.to_f32()
+}
+
+pub fn Frame.frame_to_second(f: Frame, frame: u64) -> f32 { frame.to_f32() / f.fps.to_f32() }
+
+pub fn Frame.second_to_frame(f: Frame, second: f32) -> u64 {
+    seconds_to_frames(second.to_f64(), f.fps)
+}
+
+pub fn Frame.clone_with_scene_offset(f: Frame, offset: u64) -> Frame {
+    Frame { index: if f.global_index > offset { f.global_index - offset } else { 0 }, global_index: f.global_index, fps: f.fps }
+}
+
+pub fn Frame.into_global(f: Frame) -> Frame {
+    Frame { index: f.global_index, global_index: f.global_index, fps: f.fps }
+}
