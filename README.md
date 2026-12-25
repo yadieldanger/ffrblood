@@ -7,6 +7,11 @@ with real TrueType outlines, PNG stills, and H.264/MP4 video output, plus native
 decoding/DSP, WebVTT caption parsing and caption rendering, and media clip timing/probing. First
 published as `fframes` at `v0.1.0`; renamed to `ffrblood` in `v0.2.0`.
 
+**ffrblood is first a rendering library** for Blood projects (`blood pkg add ...` and call the
+modules directly), and it also ships a **standalone `ffrblood` CLI** built from `main.blood`
+(`render`, `still`, `info`, `help`) so the renderer can be used on its own without writing code.
+A prebuilt Windows `ffrblood.exe` is attached to each GitHub release.
+
 The package is ordinary zero-`unsafe`, pure-Blood source. It does not wrap Rust `fframes`, does
 not use FFI, and does not call C for rendering. `ffmpeg` is optional and is spawned only as a
 codec/muxer for video: frames are rendered and animated in Blood and streamed to it as raw RGBA.
