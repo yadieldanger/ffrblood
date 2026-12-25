@@ -1,6 +1,6 @@
 namespace ffrblood
 
-pub const FFRBLOOD_VERSION: str = "0.2.0"
+pub const FFRBLOOD_VERSION: str = "0.3.0"
 
 @derive(Show)
 enum CliError { Usage { message: str } }
@@ -199,7 +199,7 @@ fn run_still(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { st
 }
 
 fn info_text() -> str {
-    "ffrblood $FFRBLOOD_VERSION (Blood native, package ffrblood)\n\nNative modules (zero unsafe, pure Blood):\n  color      hex/rgb/rgba, SVG strings, f64-channel animation, source-over blending\n  time       seconds_to_frames snapping, Duration arithmetic, timeline TimeSpec ranges\n  easing     cubic-bezier inversion and closed-form damped springs\n  animation  keyframe tracks with holds, explicit ends, loops and springs; Frame\n  transform  SVG transform strings and affine matrices\n  truetype   pure-Blood sfnt/TrueType parser: cmap, advances, simple + composite glyphs, quad paths\n  fonts      embedded DM Sans Medium and JetBrains Mono Regular (SIL OFL 1.1), font registry\n  markup     recursive SVG tree builder, escaping, serializer\n  raster     pkg/svg geometry + vector TrueType text lowered to paths + PNG via pkg/image\n  video      raw RGBA pipe to external ffmpeg for H.264 MP4 muxing\n  demo       canonical upstream fframes hello-world as a reusable scaled scene\n\nExternal tools: ffmpeg only for video encoding. Stills are fully in-process.\nText uses horizontal TrueType advances; kerning/GPOS and complex shaping are not ported.\nUnported upstream surfaces are listed in PORTING.md.\n"
+    "ffrblood $FFRBLOOD_VERSION (Blood native, package ffrblood)\n\nNative modules (zero unsafe, pure Blood):\n  color      hex/rgb/rgba, SVG strings, f64-channel animation, source-over blending\n  time       seconds_to_frames snapping, Duration arithmetic, timeline TimeSpec ranges\n  easing     cubic-bezier inversion and closed-form damped springs\n  animation  keyframe tracks with holds, explicit ends, loops and springs; Frame\n  transform  SVG transform strings and affine matrices\n  truetype   pure-Blood sfnt/TrueType parser: cmap, composites, GPOS kerning, GSUB ligatures\n  fonts      six embedded faces: DM Sans and JetBrains Mono Regular/Medium/Bold (SIL OFL 1.1)\n  markup     recursive SVG tree builder, escaping, serializer, radial gradients\n  raster     vendored pkg/svg fork with radial gradients, vector text to paths, PNG via pkg/image\n  audio      WAV decode/encode, AudioMap, FFT analysis, window functions and effects\n  captions   native WebVTT parser and Highlight/Word/Reveal/Karaoke SVG captions\n  media      WAV/ISOBMFF header probing and clip timing with speed, reverse and loop\n  video      raw RGBA pipe to external ffmpeg for H.264 MP4, optional AAC audio muxing\n  demo       canonical upstream fframes hello-world as a reusable scaled scene\n\nExternal tools: ffmpeg only for video encoding. Stills are fully in-process.\nComplex shaping (Arabic/Indic/RTL) is not ported; unported surfaces are listed in PORTING.md.\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {

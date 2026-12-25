@@ -1,6 +1,6 @@
 Package {
     name: "ffrblood"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "ffrblood.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     test_caps: [.Fs]

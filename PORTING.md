@@ -118,7 +118,7 @@ These modules/crates are real parts of upstream and are **not** silently claimed
 Evidence recorded during local validation (Blood `0.0.22`, Windows, 24 Dec 2026). Generated
 outputs and reports live in `out/` on the development machine; `out/`, `.blood/`, and binaries
 are intentionally excluded from the published Git package. All final artifacts come from the
-rebuilt vector-enabled `ffrblood` 0.2.0 binary:
+rebuilt vector-enabled `ffrblood` 0.3.0 binary:
 
 - `blood check`: `ok: check`.
 - `blood test`: **73 passing cases, 0 failures** (`blood check`: `ok: check`).
@@ -143,7 +143,7 @@ rebuilt vector-enabled `ffrblood` 0.2.0 binary:
   - `clip_tests.blood` (10): trim/speed/reverse/looping timing via `source_time_at`,
     `is_visible_at`, `visible_interval`, `to_duration`, `from_probed`, `text_visible_interval`,
     and WAV/MP4 header probing (`probe_wav_bytes`, `probe_mp4_bytes`, `probe_file`, `probe_duration`).
-- `blood build`: `ok: built ffrblood.main -> ffrblood.exe` (final `ffrblood` 0.2.0 binary
+- `blood build`: `ok: built ffrblood.main -> ffrblood.exe` (final `ffrblood` 0.3.0 binary
   **2,453,504 bytes**, release build, timestamp 24 Dec 2026 16:42:49). The embedded vector fonts
   add about 399 KB over the earlier 2,054,656-byte bitmap-only binary.
 - CLI validation (pre-font build, unchanged option parser): odd canvas, zero fps, unknown

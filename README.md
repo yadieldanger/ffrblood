@@ -98,7 +98,7 @@ capability through a grant. Put this in the consumer's `package.blood` first:
 ```blood
 Package {
     name: "my_app"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "my_app.main"
     grants: [Grant { via: ["ffrblood", "image"], caps: [.Fs] }]
 }
@@ -107,7 +107,7 @@ Package {
 Then add the pinned release tag from PowerShell:
 
 ```powershell
-blood pkg add github:yadieldanger/ffrblood@v0.2.0 --caps Clock,Env,Fs,Process,Stdio
+blood pkg add github:yadieldanger/ffrblood@v0.3.0 --caps Clock,Env,Fs,Process,Stdio
 blood pkg why ffrblood
 ```
 
