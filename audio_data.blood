@@ -1,0 +1,449 @@
+/// Native port of fframes audio_data: interleaved PCM storage, WAV decode/encode,
+/// simple transformations, and an AudioMap amplitude sampler for reactive animation.
+namespace ffrblood
+
+/// Interleaved floating-point samples in -1..1. `channels` frames are laid out per sample.
+pub struct AudioData {
+    pub sample_rate: u32
+    pub channels: u16
+    pub samples: Vec<f32>
+}
+
+/// Decode errors for the native WAV reader.
+@derive(Copy, Eq, Show)
+pub enum AudioError {
+    /// Missing/not RIFF/WAVE, or a malformed fmt/data layout.
+    InvalidHeader
+    /// A readable WAV whose format tag or bit depth is not supported.
+    UnsupportedFormat
+    /// The file or a chunk payload ends early.
+    Truncated
+}
+
+/// Number of multi-channel frames in the buffer.
+pub fn AudioData.frames(a: AudioData) -> u64 {
+    if a.channels == 0u16 { 0u64 } else { a.samples.len() / a.channels.to_u64() }
+}
+
+/// Duration in seconds derived from frame count and sample rate.
+pub fn AudioData.duration_seconds(a: AudioData) -> f64 {
+    if a.sample_rate == 0u32 { return 0.0f64 }
+    a.frames().to_f64() / a.sample_rate.to_f64()
+}
+
+/// True when there are no complete frames.
+pub fn AudioData.is_empty(a: AudioData) -> bool { a.frames() == 0u64 }
+
+priv fn wav_tag_eq(bytes: [u8], at: u64, tag: str) -> bool {
+    if at + 4u64 > bytes.len() { return false }
+    let want = std.bytes.of_str(tag)
+    std.bytes.eq(bytes[at..at + 4u64], want.view_of())
+}
+
+/// Decode a RIFF/WAVE buffer into interleaved f32 samples. Walks all chunks, skipping
+/// unknown ones (LIST, JUNK, fact, ...) with odd-size padding, and accepts PCM 8/16/24/32
+/// plus IEEE float 32 for any channel count.
+pub fn decode_wav(bytes: [u8]) -> Result<AudioData, AudioError> {
+    if bytes.len() < 12u64 { return .Err(AudioError.Truncated) }
+    if !wav_tag_eq(bytes, 0u64, "RIFF") || !wav_tag_eq(bytes, 8u64, "WAVE") {
+        return .Err(AudioError.InvalidHeader)
+    }
+    let pos: u64 = 12u64
+    let has_fmt: bool = false
+    let has_data: bool = false
+    let format_tag: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let bits: u16 = 0u16
+    let data_start: u64 = 0u64
+    let data_len: u64 = 0u64
+    while pos + 8u64 <= bytes.len() {
+        let size: u64 = std.bytes.load_u32_le(bytes, pos + 4u64).to_u64()
+        let payload: u64 = pos + 8u64
+        if payload + size > bytes.len() { return .Err(AudioError.Truncated) }
+        if wav_tag_eq(bytes, pos, "fmt ") {
+            if size < 16u64 { return .Err(AudioError.InvalidHeader) }
+            format_tag = std.bytes.load_u16_le(bytes, payload)
+            channels = std.bytes.load_u16_le(bytes, payload + 2u64)
+            sample_rate = std.bytes.load_u32_le(bytes, payload + 4u64)
+            bits = std.bytes.load_u16_le(bytes, payload + 14u64)
+            has_fmt = true
+        } else if wav_tag_eq(bytes, pos, "data") {
+            data_start = payload
+            data_len = size
+            has_data = true
+        }
+        pos = payload + size + (size & 1u64)
+    }
+    if !has_fmt || !has_data { return .Err(AudioError.InvalidHeader) }
+    if channels == 0u16 || sample_rate == 0u32 { return .Err(AudioError.InvalidHeader) }
+    let bytes_per_sample: u64 = if format_tag == 1u16 {
+        if bits != 8u16 && bits != 16u16 && bits != 24u16 && bits != 32u16 {
+            return .Err(AudioError.UnsupportedFormat)
+        }
+        bits.to_u64() / 8u64
+    } else if format_tag == 3u16 {
+        if bits != 32u16 { return .Err(AudioError.UnsupportedFormat) }
+        4u64
+    } else {
+        return .Err(AudioError.UnsupportedFormat)
+    }
+    let frame_bytes: u64 = channels.to_u64() * bytes_per_sample
+    if frame_bytes == 0u64 || data_len % frame_bytes != 0u64 {
+        return .Err(AudioError.Truncated)
+    }
+    let total_samples: u64 = data_len / bytes_per_sample
+    let samples: Vec<f32> = Vec.with_capacity(total_samples)
+    let i: u64 = 0u64
+    while i < total_samples {
+        let at: u64 = data_start + i * bytes_per_sample
+        let s: f32 = if format_tag == 3u16 {
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+        } else if bits == 8u16 {
+            (bytes[at].to_f32() - 128.0f32) / 128.0f32
+        } else if bits == 16u16 {
+            std.bytes.load_i16_le(bytes, at).to_f32() / 32768.0f32
+        } else if bits == 24u16 {
+            std.bytes.load_i24_le(bytes, at).to_f32() / 8388608.0f32
+        } else {
+            std.bytes.load_i32_le(bytes, at).to_f32() / 2147483648.0f32
+        }
+        samples.push(s)
+        i += 1u64
+    }
+    .Ok(AudioData { sample_rate, channels, samples })
+}
+
+priv fn clamp_sample(x: f32) -> f32 {
+    if x > 1.0f32 { 1.0f32 } else if x < -1.0f32 { -1.0f32 } else { x }
+}
+
+/// Encode interleaved samples as a canonical 16-bit PCM WAV file.
+pub fn encode_wav(audio: AudioData) -> Vec<u8> {
+    let channels: u16 = if audio.channels == 0u16 { 1u16 } else { audio.channels }
+    let rate: u32 = if audio.sample_rate == 0u32 { 1u32 } else { audio.sample_rate }
+    let data_bytes: u64 = audio.samples.len() * 2u64
+    let block_align: u16 = channels * 2u16
+    let byte_rate: u32 = rate * block_align.to_u32()
+    let b = std.bytes.Bytes.with_capacity(44u64 + data_bytes)
+    b.push_str("RIFF")
+    b.push_u32_le((36u64 + data_bytes).to_u32())
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(channels)
+    b.push_u32_le(rate)
+    b.push_u32_le(byte_rate)
+    b.push_u16_le(block_align)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes.to_u32())
+    for s in audio.samples {
+        let rounded: i32 = (s * 32768.0f32).round().to_i32()
+        let v: i32 = if rounded > 32767i32 { 32767i32 } else if rounded < -32768i32 { -32768i32 } else { rounded }
+        let u: u16 = if v < 0i32 { (v + 65536i32).to_u16() } else { v.to_u16() }
+        b.push_u16_le(u)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Scale every sample by a linear factor, clamping to -1..1.
+pub fn gain(audio: AudioData, factor: f32) -> AudioData {
+    let samples: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    for s in audio.samples {
+        samples.push(clamp_sample(s * factor))
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples }
+}
+
+/// Scale every sample by a decibel gain (10^(db/20)), clamping to -1..1.
+pub fn gain_db(audio: AudioData, db: f32) -> AudioData {
+    let factor: f32 = std.f32.pow(10.0f32, db / 20.0f32)
+    gain(audio, factor)
+}
+
+/// Downmix all channels to mono by averaging each frame.
+pub fn mono(audio: AudioData) -> AudioData {
+    if audio.channels <= 1u16 {
+        return AudioData {
+            sample_rate: audio.sample_rate,
+            channels: 1u16,
+            samples: audio.samples.clone(),
+        }
+    }
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    let samples: Vec<f32> = Vec.with_capacity(nf)
+    let f: u64 = 0u64
+    while f < nf {
+        let base: u64 = f * ch
+        let sum: f32 = 0.0f32
+        let c: u64 = 0u64
+        while c < ch {
+            sum += audio.samples[base + c]
+            c += 1u64
+        }
+        samples.push(sum / ch.to_f32())
+        f += 1u64
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: 1u16, samples }
+}
+
+priv fn audio_clamp_frame(raw: f64, total: u64) -> u64 {
+    if raw <= 0.0f64 { return 0u64 }
+    if raw >= total.to_f64() { return total }
+    raw.to_u64()
+}
+
+/// Extract the frame range [start_seconds, end_seconds), clamped to the audio bounds.
+pub fn slice_seconds(audio: AudioData, start_seconds: f64, end_seconds: f64) -> AudioData {
+    let total: u64 = audio.frames()
+    let rate: f64 = audio.sample_rate.to_f64()
+    let start: u64 = audio_clamp_frame(start_seconds * rate, total)
+    let end: u64 = audio_clamp_frame(end_seconds * rate, total)
+    let samples: Vec<f32> = if end <= start {
+        Vec.new()
+    } else {
+        let ch: u64 = audio.channels.to_u64()
+        audio.samples.slice(start * ch, end * ch)
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples }
+}
+
+/// Strip leading and trailing frames whose channel amplitudes are all <= threshold.
+pub fn trim_silence(audio: AudioData, threshold: f32) -> AudioData {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    if ch == 0u64 || nf == 0u64 {
+        return AudioData {
+            sample_rate: audio.sample_rate,
+            channels: audio.channels,
+            samples: audio.samples.clone(),
+        }
+    }
+    let first: u64 = nf
+    let last: u64 = 0u64
+    let f: u64 = 0u64
+    while f < nf {
+        let base: u64 = f * ch
+        let loud: bool = false
+        let c: u64 = 0u64
+        while c < ch {
+            let s: f32 = audio.samples[base + c]
+            let a: f32 = if s < 0.0f32 { -s } else { s }
+            if a > threshold { loud = true }
+            c += 1u64
+        }
+        if loud {
+            if first == nf { first = f }
+            last = f + 1u64
+        }
+        f += 1u64
+    }
+    if first >= last {
+        return AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples: Vec.new() }
+    }
+    AudioData {
+        sample_rate: audio.sample_rate,
+        channels: audio.channels,
+        samples: audio.samples.slice(first * ch, last * ch),
+    }
+}
+
+/// Append two buffers with matching sample rate and channel count; mismatched input keeps
+/// the first buffer unchanged.
+pub fn concat(a: AudioData, b: AudioData) -> AudioData {
+    if a.sample_rate != b.sample_rate || a.channels != b.channels {
+        return AudioData {
+            sample_rate: a.sample_rate,
+            channels: a.channels,
+            samples: a.samples.clone(),
+        }
+    }
+    let samples: Vec<f32> = Vec.with_capacity(a.samples.len() + b.samples.len())
+    for s in a.samples { samples.push(s) }
+    for s in b.samples { samples.push(s) }
+    AudioData { sample_rate: a.sample_rate, channels: a.channels, samples }
+}
+
+/// Sum two buffers aligned at sample 0, clamping to -1..1; output uses the first buffer's format.
+pub fn mix(a: AudioData, b: AudioData) -> AudioData {
+    let n: u64 = if a.samples.len() >= b.samples.len() { a.samples.len() } else { b.samples.len() }
+    let samples: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let sa: f32 = if i < a.samples.len() { a.samples[i] } else { 0.0f32 }
+        let sb: f32 = if i < b.samples.len() { b.samples[i] } else { 0.0f32 }
+        samples.push(clamp_sample(sa + sb))
+        i += 1u64
+    }
+    AudioData { sample_rate: a.sample_rate, channels: a.channels, samples }
+}
+
+/// Peak absolute sample amplitude, or 0 for empty audio.
+pub fn AudioData.peak(audio: AudioData) -> f32 {
+    let p: f32 = 0.0f32
+    for s in audio.samples {
+        let a: f32 = if s < 0.0f32 { -s } else { s }
+        if a > p { p = a }
+    }
+    p
+}
+
+/// Scale all samples so the peak absolute amplitude equals the target (clamped to 0..1).
+pub fn normalize(audio: AudioData, target: f32) -> AudioData {
+    let p: f32 = audio.peak()
+    let t: f32 = if target < 0.0f32 { 0.0f32 } else if target > 1.0f32 { 1.0f32 } else { target }
+    if p <= 0.0f32 {
+        return AudioData {
+            sample_rate: audio.sample_rate,
+            channels: audio.channels,
+            samples: audio.samples.clone(),
+        }
+    }
+    let scale: f32 = t / p
+    let samples: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    for s in audio.samples {
+        samples.push(clamp_sample(s * scale))
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples }
+}
+
+/// Overall root-mean-square amplitude across all channels.
+pub fn rms_overall(audio: AudioData) -> f64 {
+    if audio.samples.is_empty() { return 0.0f64 }
+    let sum: f64 = 0.0f64
+    for s in audio.samples {
+        let v: f64 = s.to_f64()
+        sum += v * v
+    }
+    std.f64.sqrt(sum / audio.samples.len().to_f64())
+}
+
+/// RMS amplitude in the window [seconds, seconds + window_seconds) across all channels.
+pub fn rms_at(audio: AudioData, seconds: f64, window_seconds: f64) -> f64 {
+    if window_seconds <= 0.0f64 { return 0.0f64 }
+    let total: u64 = audio.frames()
+    let rate: f64 = audio.sample_rate.to_f64()
+    if total == 0u64 || rate <= 0.0f64 { return 0.0f64 }
+    let start: u64 = audio_clamp_frame(seconds * rate, total)
+    let end: u64 = audio_clamp_frame((seconds + window_seconds) * rate, total)
+    if end <= start { return 0.0f64 }
+    let ch: u64 = audio.channels.to_u64()
+    let from: u64 = start * ch
+    let to: u64 = end * ch
+    let count: u64 = to - from
+    if count == 0u64 { return 0.0f64 }
+    let sum: f64 = 0.0f64
+    let i: u64 = from
+    while i < to {
+        let v: f64 = audio.samples[i].to_f64()
+        sum += v * v
+        i += 1u64
+    }
+    std.f64.sqrt(sum / count.to_f64())
+}
+
+priv fn fade_frames(audio: AudioData, seconds: f32) -> u64 {
+    if seconds <= 0.0f32 || audio.sample_rate == 0u32 { return 0u64 }
+    let nf: u64 = audio.frames()
+    let raw: f64 = seconds.to_f64() * audio.sample_rate.to_f64()
+    let n: u64 = if raw <= 0.0f64 { 0u64 } else { raw.round().to_u64() }
+    if n > nf { nf } else { n }
+}
+
+/// Apply a linear fade-in over the first `seconds` of audio.
+pub fn fade_in(audio: AudioData, seconds: f32) -> AudioData {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    let ff: u64 = fade_frames(audio, seconds)
+    if ch == 0u64 || ff == 0u64 || nf == 0u64 {
+        return AudioData {
+            sample_rate: audio.sample_rate,
+            channels: audio.channels,
+            samples: audio.samples.clone(),
+        }
+    }
+    let samples: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    let f: u64 = 0u64
+    while f < nf {
+        let g: f32 = if f < ff {
+            if ff <= 1u64 { 0.0f32 } else { f.to_f32() / (ff - 1u64).to_f32() }
+        } else { 1.0f32 }
+        let base: u64 = f * ch
+        let c: u64 = 0u64
+        while c < ch {
+            samples.push(audio.samples[base + c] * g)
+            c += 1u64
+        }
+        f += 1u64
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples }
+}
+
+/// Apply a linear fade-out over the last `seconds` of audio.
+pub fn fade_out(audio: AudioData, seconds: f32) -> AudioData {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    let ff: u64 = fade_frames(audio, seconds)
+    if ch == 0u64 || ff == 0u64 || nf == 0u64 {
+        return AudioData {
+            sample_rate: audio.sample_rate,
+            channels: audio.channels,
+            samples: audio.samples.clone(),
+        }
+    }
+    let start: u64 = if ff >= nf { 0u64 } else { nf - ff }
+    let samples: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    let f: u64 = 0u64
+    while f < nf {
+        let g: f32 = if f >= start {
+            let k: u64 = f - start
+            if ff <= 1u64 { 0.0f32 } else { 1.0f32 - k.to_f32() / (ff - 1u64).to_f32() }
+        } else { 1.0f32 }
+        let base: u64 = f * ch
+        let c: u64 = 0u64
+        while c < ch {
+            samples.push(audio.samples[base + c] * g)
+            c += 1u64
+        }
+        f += 1u64
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples }
+}
+
+/// An audio buffer bound to an output range for time-driven amplitude animation.
+pub struct AudioMap {
+    pub audio: AudioData
+    pub min_out: f64 = 0.0
+    pub max_out: f64 = 1.0
+}
+
+/// Wrap decoded audio in an AudioMap with the identity range 0..1.
+pub fn AudioMap.new(move audio: AudioData) -> AudioMap {
+    AudioMap { audio, min_out: 0.0f64, max_out: 1.0f64 }
+}
+
+/// Set the output range used by `value_at`.
+pub fn AudioMap.map_range(move m: AudioMap, min_out: f64, max_out: f64) -> AudioMap {
+    AudioMap { audio: m.audio, min_out, max_out }
+}
+
+/// RMS amplitude in the window at `seconds`, clamped to 0..1.
+pub fn AudioMap.amplitude_at(m: AudioMap, seconds: f64, window_seconds: f64) -> f64 {
+    std.f64.clamp(rms_at(m.audio, seconds, window_seconds), 0.0f64, 1.0f64)
+}
+
+/// Amplitude at `seconds` mapped linearly into this map's min_out..max_out range.
+pub fn AudioMap.value_at(m: AudioMap, seconds: f64, window_seconds: f64) -> f64 {
+    let amp: f64 = rms_at(m.audio, seconds, window_seconds)
+    let a: f64 = std.f64.clamp(amp, 0.0f64, 1.0f64)
+    m.min_out + a * (m.max_out - m.min_out)
+}
+
+/// Audio samples per display frame at `fps`, e.g. for frame-stepping an animation.
+pub fn AudioMap.samples_per_frame(m: AudioMap, fps: u64) -> f64 {
+    if fps == 0u64 { return 0.0f64 }
+    m.audio.sample_rate.to_f64() / fps.to_f64()
+}

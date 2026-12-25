@@ -39,6 +39,50 @@ pub fn spawn_mp4(width: u64, height: u64, fps: u64, output: str, crf: u32, prese
     std.sys.spawn_stdin(cmd)?
 }
 
+/// Spawn `ffmpeg` reading raw RGBA frames from stdin plus an external audio file
+/// (input 1), muxing an H.264 yuv420p MP4 with AAC 192k audio trimmed by `-shortest`.
+/// The caller must write exactly width*height*4 bytes per frame, then call finish_encoding.
+pub fn spawn_mp4_with_audio(width: u64, height: u64, fps: u64, output: str, crf: u32, preset: str, audio_path: str)
+    -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "rawvideo")
+    std.sys.arg(mut cmd, "-pixel_format")
+    std.sys.arg(mut cmd, "rgba")
+    std.sys.arg(mut cmd, "-video_size")
+    std.sys.arg(mut cmd, "${width}x${height}")
+    std.sys.arg(mut cmd, "-framerate")
+    std.sys.arg(mut cmd, "${fps}")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, "pipe:0")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, audio_path)
+    std.sys.arg(mut cmd, "-c:v")
+    std.sys.arg(mut cmd, "libx264")
+    std.sys.arg(mut cmd, "-preset")
+    std.sys.arg(mut cmd, preset)
+    std.sys.arg(mut cmd, "-crf")
+    std.sys.arg(mut cmd, "${crf}")
+    // 4:2:0 requires even dimensions; the CLI validates canvas size before spawning.
+    std.sys.arg(mut cmd, "-pix_fmt")
+    std.sys.arg(mut cmd, "yuv420p")
+    std.sys.arg(mut cmd, "-r")
+    std.sys.arg(mut cmd, "${fps}")
+    std.sys.arg(mut cmd, "-c:a")
+    std.sys.arg(mut cmd, "aac")
+    std.sys.arg(mut cmd, "-b:a")
+    std.sys.arg(mut cmd, "192k")
+    std.sys.arg(mut cmd, "-shortest")
+    std.sys.arg(mut cmd, "-movflags")
+    std.sys.arg(mut cmd, "+faststart")
+    std.sys.arg(mut cmd, output)
+    std.sys.spawn_stdin(cmd)?
+}
+
 pub fn write_frame(mut encoder: std.sys.PipeChild, pixels: [u8]) needs { std.sys.Process } fails { std.sys.IoError } {
     encoder.write_all(pixels)?
 }

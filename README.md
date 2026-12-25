@@ -3,8 +3,9 @@
 Native [Blood](https://github.com/anomalyco/blood) port of the deterministic authoring core of
 [`dmtrkovalenko/fframes`](https://github.com/dmtrkovalenko/fframes) v1.5.0: colors, timeline math,
 easing and springs, keyframe tracks, affine transforms, SVG tree authoring, CPU rasterization
-with real TrueType outlines, PNG stills, and H.264/MP4 video output. First published as
-`fframes` at `v0.1.0`; renamed to `ffrblood` in `v0.2.0`.
+with real TrueType outlines, PNG stills, and H.264/MP4 video output, plus native WAV audio
+decoding/DSP, WebVTT caption parsing and caption rendering, and media clip timing/probing. First
+published as `fframes` at `v0.1.0`; renamed to `ffrblood` in `v0.2.0`.
 
 The package is ordinary zero-`unsafe`, pure-Blood source. It does not wrap Rust `fframes`, does
 not use FFI, and does not call C for rendering. `ffmpeg` is optional and is spawned only as a
@@ -27,12 +28,20 @@ workspace has been ported. See [`PORTING.md`](PORTING.md) for the module-by-modu
 | `truetype.blood` | Pure-Blood sfnt/TrueType parser: format-4 `cmap`, `hmtx` advances, simple contours, composite XY/transform components, quadratic SVG path emission, GSUB `liga` ligatures, GPOS kerning, per-glyph fallback, styled `FontRegistry` shaping |
 | `embedded_fonts.blood` | Hex-embedded OFL fonts: six faces (DM Sans Regular/Medium/Bold and JetBrains Mono Regular/Medium/Bold), decoded in memory by `bundled_fonts()` |
 | `raster.blood` | Pure-Blood `svg` rasterization of geometry **and vector TrueType text** (honors `font-weight`, `font-style`, `letter-spacing`), PNG encoding through `image`; legacy bitmap fallback |
-| `video.blood` | Streaming raw RGBA into an FFmpeg child process for H.264 MP4 |
+| `video.blood` | Streaming raw RGBA into an FFmpeg child process for H.264 MP4: `spawn_mp4` and `spawn_mp4_with_audio` (optional AAC 192k audio track) |
+| `audio_data.blood` | `AudioData` (interleaved f32 samples), native RIFF/WAVE `decode_wav` / `encode_wav`, gain, mono, trimming, slicing, concat/mix, normalize, RMS, fades, and `AudioMap` amplitude-to-value sampling for reactive animation |
+| `audio_window_functions.blood` | Analysis windows: `hann`, `hamming`, `blackman`, `bartlett`, `rectangular`, `sine`, `apply_window` |
+| `audio_analysis.blood` | Radix-2 Cooley-Tukey `fft` / `fft_complex`, `magnitude_spectrum`, `peak_frequency`, `zero_crossing_rate`, RMS/peak, dBFS, `envelope`, `channel_rms`, `spectrum_at` |
+| `audio_effects.blood` | `lowpass`, `highpass`, `echo`, `tremolo`, `compressor`, `bitcrush`, `distortion`, `resample_linear`, `hard_clip` |
+| `webvtt.blood` | Native WebVTT parser: `parse_vtt`, `parse_timestamp`, `format_timestamp`, `cue_at`, `cues_between`, `cue_words`, `parse_cue_text`, `extract_vtt_styles`, `strip_vtt_tags` (`VttCue`, `VttSettings`, `VttStyle`, `VttWord`, `VttError`) |
+| `captions.blood` | `Captions` builder with `Highlight`, `Word`, `Reveal` and `Karaoke` modes; `Captions.frame(seconds, width, height)` emits an `SvgDocument` |
+| `media_probe.blood` | Pure-Blood WAV/RIFF and ISOBMFF header probing (`probe_wav_bytes`, `probe_mp4_bytes`, `probe_file`) with optional `probe_with_ffprobe` fallback; `MediaInfo`, `ProbeError` |
+| `clip.blood` | Media clip timing: `Clip` (`new`, `trim`, `with_speed`, `reverse`, `looping`, `source_time_at`, `is_visible_at`, `visible_interval`, `to_duration`, `from_probed`), `VisibleInterval`, `text_visible_interval`, `probe_duration` |
 | `demo.blood` | Upstream `examples/hello-world` rebuilt as a resolution-independent `HelloWorld` scene |
 | `main.blood` | `ffrblood` CLI: `render`, `still`, `info`, `help` |
 | `workspace.blood` | Workspace file wiring the local `vendor/svg` fork into the build |
 | `vendor/svg/` | Local fork of the Blood `svg` package with native radial gradient rasterization |
-| `*_tests.blood` | Native Blood conformance and integration tests, including `radial_tests.blood` and `typography_tests.blood` |
+| `*_tests.blood` | Native Blood conformance and integration tests, including `radial_tests.blood`, `typography_tests.blood`, `audio_tests.blood`, `audio_effects_tests.blood`, `webvtt_tests.blood` and `clip_tests.blood` |
 | `assets/fonts/` | Original TTF binaries and SIL OFL 1.1 license texts for all six embedded faces |
 
 Dependencies: `svg` comes from the local vendored fork at `vendor/svg` (wired through
@@ -52,6 +61,7 @@ support. `color`, `xml` and `image` remain pinned upstream Blood packages in `pa
 blood build
 .\ffrblood.exe info
 .\ffrblood.exe render --width 640 --height 360 --fps 30 --seconds 4 --output out\hello.mp4
+.\ffrblood.exe render --seconds 4 --audio soundtrack.wav --output out\scored.mp4
 .\ffrblood.exe still --frame 45 --width 1280 --height 720 --output out\frame.png
 .\ffrblood.exe still --output out\poster.svg
 ```
@@ -60,8 +70,9 @@ The built binary location is printed by `blood build`; use `-o ffrblood.exe` if 
 places it elsewhere.
 
 `render` options: `--width`, `--height` (even, 2..32768), `--fps`, `--seconds`, `--slug`,
-`--crf` (0..51), `--preset`, `-o/--output`. Unknown flags, missing values and invalid numbers
-return exit status 2 with a message.
+`--crf` (0..51), `--preset`, `-o/--output`, and `--audio PATH` to mux an external audio file
+(WAV or any FFmpeg-readable track, probed first for a usable duration). Unknown flags, missing
+values and invalid numbers return exit status 2 with a message.
 
 `still` accepts the canvas/fps/slug options plus `--frame N` or `--at SECONDS`. An output ending
 in `.svg` writes portable markup without rasterizing; otherwise a PNG is written (RGB8 when
@@ -70,8 +81,9 @@ opaque, RGBA8 when translucent). PNG stills never start an external process.
 The CLI's `render`/`still` currently render the built-in reference film. A custom film is written
 as Blood code against the library API below, then compiled into your own entry point.
 
-Output format: MP4, H.264 (`libx264`), `yuv420p`, no audio stream, fast-start metadata. Raw
-frames are fed on stdin; no temporary PNG sequence or shell command is involved.
+Output format: MP4, H.264 (`libx264`), `yuv420p`, fast-start metadata, no audio stream unless
+`--audio` is given (then AAC 192k, trimmed to the video with `-shortest`). Raw frames are fed on
+stdin; no temporary PNG sequence or shell command is involved.
 
 ## Library
 
@@ -151,7 +163,8 @@ Rendering API: `render_surface(doc) -> svg.Surface fails { svg.Error }` (builds 
 registry for that call), `render_surface_with_fonts(doc, fonts)` (reuses a registry across
 frames), `render_surface_bitmap(doc)` (explicit legacy 8x8 fallback), `encode_png(surface) ->
 Vec<u8> fails { image.Error }`, `surface_to_bmp(surface) -> Vec<u8>`, `spawn_mp4(...)`,
-`write_frame(...)`, `finish_encoding(...)`, `abort_encoding(...)`.
+`spawn_mp4_with_audio(..., audio_path)`, `write_frame(...)`, `finish_encoding(...)`,
+`abort_encoding(...)`.
 
 ### Vector text and fonts
 
@@ -227,6 +240,8 @@ let doc = film.frame(frame, 640u64, 360u64)
    straight alpha when translucent.
 5. Video: the straight RGBA pixel vector is written directly to FFmpeg's `pipe:0`; FFmpeg only
    performs H.264 encoding and MP4 muxing. No temporary PNG sequence or shell is involved.
+   With `spawn_mp4_with_audio` (or the CLI `--audio` flag) the same child process also takes an
+   audio file as input 1 and muxes it as AAC 192k, trimmed to the video length with `-shortest`.
 
 The optional legacy path, `render_surface_bitmap(doc)`, keeps the previous embedded 8x8 bitmap
 overlay for callers needing no OpenType outlines. `render_surface` falls back to it only if
@@ -251,8 +266,9 @@ the embedded vector fonts fail to parse. `SvgNode.text` now defaults to `font-fa
   (BMP); no TrueType Collections (`.ttc`), CFF/OpenType `.otf`, color tables, or variable
   axes. Unmapped codepoints map to glyph 0 as usual. Invalid/truncated fonts return
   `FontError.InvalidFont`.
-- Layout convenience for wrapping, fitting, ellipsis, span runs, rich inline markup and
-  captions remains unported. `text_path` produces an absolute path per line; `to_markup()`
+- Layout convenience for wrapping, fitting, ellipsis, span runs and rich inline markup remains
+  unported; captions are rendered by the separate `captions.blood` component. `text_path`
+  produces an absolute path per line; `to_markup()`
   still emits original `<text>` elements for browsers, which may substitute their own fonts.
 - Native radial gradients: `RadialStop`, `RadialGradient` (`new`, `with_focal`, `with_spread`,
   `in_user_space`, `with_transform`), `SvgDocument.radial_gradient(id, gradient)`,
@@ -263,6 +279,45 @@ the embedded vector fonts fail to parse. `SvgNode.text` now defaults to `font-fa
   The vendored fork rasterizes radial gradients (pad/spread modes, focal point,
   `gradientTransform`); linear gradients, paths, shapes, strokes, transforms and opacity
   remain. Anti-aliasing is analytic CPU coverage, not bit-for-bit tiny-skia parity.
+
+## Audio, captions and media clips
+
+Audio decoding, analysis and effects are native Blood, with no WAV library or FFmpeg needed:
+
+```blood
+let bytes = std.sys.Fs.read("beat.wav")?
+let audio = decode_wav(bytes)?                    // AudioData: interleaved f32 samples in -1..1
+let map = AudioMap.new(audio).map_range(0.0f64, 80.0f64)
+let pulse: f64 = map.value_at(1.25f64, 0.05f64)   // RMS amplitude over a 50 ms window
+let doc = SvgDocument.new(640u64, 360u64).background(Color.hex("#0f172a"))
+    .add(SvgNode.circle(320.0f64, 180.0f64, 40.0f64 + pulse, Color.hex("#2563eb")))
+
+// Or build AudioData directly and write it back out as a WAV.
+let tone = AudioData { sample_rate: 44100u32, channels: 1u16, samples: Vec.new() }
+let wav_bytes: Vec<u8> = encode_wav(fade_in(tone, 0.25f32))
+```
+
+WebVTT cues parse natively and feed the `Captions` builder, whose `frame` returns a normal
+`SvgDocument` for one instant:
+
+```blood
+let cues = parse_vtt(vtt_source)?                 // Vec<VttCue>, timestamps in milliseconds
+let captions = Captions.new(cues)
+    .with_mode(.Karaoke)
+    .with_font("DM Sans", 42.0f64)
+    .with_position(320.0f64, 300.0f64)
+let frame_doc = captions.frame(1.5f64, 640u64, 360u64)
+let png = encode_png(render_surface(frame_doc)?)?
+```
+
+Rendered video can carry a soundtrack: `render --audio soundtrack.wav` (or
+`spawn_mp4_with_audio(...)` from library code) muxes AAC 192k alongside the H.264 stream.
+
+Supporting helpers: `gain`, `gain_db`, `mono`, `slice_seconds`, `trim_silence`, `concat`, `mix`,
+`normalize`, `rms_overall`, `rms_at`, `fade_in`, `fade_out`; FFT/spectrum and loudness helpers in
+`audio_analysis.blood`; the effect chain functions in `audio_effects.blood`; `probe_file` /
+`probe_with_ffprobe` for duration and stream info; and `Clip` for source-time remapping, speed,
+reverse and looping when aligning media to timeline moments.
 
 ## Verification
 
@@ -279,8 +334,13 @@ Bezier curves, spring/tween gaps, duration/timeline resolution, XML escaping, re
 through the rasterizer, vector glyph coverage/anchors and legacy bitmap fallback, font registry
 and composite-glyph decoding, radial gradients and their rasterization (`radial_tests.blood`),
 shaping/kerning/ligatures/fallback/letter-spacing (`typography_tests.blood`), PNG signatures,
-and the CLI demo's tracks. Counts and generated video evidence are recorded in
-[`PORTING.md`](PORTING.md).
+and the CLI demo's tracks. Audio coverage (`audio_tests.blood`, `audio_effects_tests.blood`) spans
+WAV decode/encode across PCM and float32 formats, gain/mono/slicing/mixing/normalization, fades,
+`AudioMap` amplitude sampling, window functions, FFT/spectrum and loudness analysis, and each
+effect. `webvtt_tests.blood` covers WebVTT parsing, timestamps, settings, inline styling, word
+timing and rendered captions in all four modes; `clip_tests.blood` covers clip trimming, speed,
+reverse/loop mapping, visibility intervals and media probing. Counts and generated video evidence
+are recorded in [`PORTING.md`](PORTING.md).
 
 `blood-lint.json` allows only `unwired_export`. That rule is advisory noise for a library whose
 public API is exercised by tests rather than by the demo binary's call graph. `blood lint` exits 0;
@@ -304,6 +364,11 @@ Upstream `svg`/`image` packages contribute their own advisory findings to the sa
   shaping (Arabic/Indic/RTL reordering), combining-mark positioning, bidi, vertical text,
   letter-spacing-aware wrapping/line breaking, span runs, italic synthesis, hinting, or
   weight-variation (fvar) axes; see the typography limits above.
+- Audio, captions and media timing are native ports rather than upstream crate bindings. The
+  Rust `hound`/`symphonia` audio decoding path, `webvtt-parser` crate and ffprobe-only probing are
+  replaced by `audio_data.blood`, `webvtt.blood` and `media_probe.blood`; `probe_with_ffprobe`
+  remains as an optional fallback. WebVTT parsing covers cues, settings, `STYLE`/`REGION`/`NOTE`
+  blocks, inline tags and per-word timing, but not full CSS selector matching for cue styling.
 - `fontTools` differential evidence for both fonts is recorded in the local `out/font-parity.txt`
   (generated during validation, not part of the published package):
   every cmap-format-4 lookup, advance, decoded contour point and on/off flag matched.

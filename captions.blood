@@ -1,0 +1,289 @@
+/// Captions component built on the SVG authoring surface. Supports the four upstream
+/// caption modes over parsed WebVTT cues with word timing from inline timestamps.
+namespace ffrblood
+
+/// Caption rendering mode.
+@derive(Copy, Eq, Show)
+pub enum CaptionMode {
+    Highlight,
+    Word,
+    Reveal,
+    Karaoke,
+}
+
+/// Caption component configuration. Build with `Captions.new` and chain `.with_*` methods.
+pub struct Captions {
+    pub cues: Vec<VttCue>,
+    pub mode: CaptionMode,
+    pub font_family: str,
+    pub font_size: f64,
+    pub color: Color,
+    pub highlight: Color,
+    pub box_color: Color,
+    pub x: f64,
+    pub y: f64,
+    pub anchor: str,
+    pub padding: f64,
+    pub line_gap: f64,
+    pub box_radius: f64,
+}
+
+/// One positioned word after line layout.
+pub struct PlacedWord {
+    pub index: u64,
+    pub text: str,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub line: u64,
+}
+
+/// Bounding line extent in document coordinates (baseline anchored).
+pub struct LineBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+}
+
+/// Create captions from parsed cues with centered white text and a translucent dark box.
+pub fn Captions.new(cues: Vec<VttCue>) -> Captions {
+    Captions {
+        cues: cues.clone(),
+        mode: .Highlight,
+        font_family: "DM Sans".clone(),
+        font_size: 36.0f64,
+        color: Color.white(),
+        highlight: Color.rgb(255u8, 214u8, 64u8),
+        box_color: Color.rgba(0u8, 0u8, 0u8, 180u8),
+        x: -1.0f64,
+        y: -1.0f64,
+        anchor: "middle".clone(),
+        padding: 10.0f64,
+        line_gap: 10.0f64,
+        box_radius: 8.0f64,
+    }
+}
+
+/// Select the caption rendering mode.
+pub fn Captions.with_mode(move c: Captions, mode: CaptionMode) -> Captions {
+    c.mode = mode
+    c
+}
+
+/// Set the anchor position. Negative x/y select automatic screen-centered placement.
+pub fn Captions.with_position(move c: Captions, x: f64, y: f64) -> Captions {
+    c.x = x
+    c.y = y
+    c
+}
+
+/// Set text, highlight and background box colors.
+pub fn Captions.with_colors(move c: Captions, color: Color, highlight: Color, box_color: Color) -> Captions {
+    c.color = color
+    c.highlight = highlight
+    c.box_color = box_color
+    c
+}
+
+/// Set the caption font family and size.
+pub fn Captions.with_font(move c: Captions, family: str, size: f64) -> Captions {
+    c.font_family = family.clone()
+    c.font_size = size
+    c
+}
+
+/// Set the horizontal text anchor (`start`, `middle` or `end`).
+pub fn Captions.with_anchor(move c: Captions, anchor: str) -> Captions {
+    c.anchor = anchor.clone()
+    c
+}
+
+/// Set the box padding around caption lines.
+pub fn Captions.with_padding(move c: Captions, padding: f64) -> Captions {
+    c.padding = padding
+    c
+}
+
+/// Set the vertical gap between wrapped caption lines.
+pub fn Captions.with_line_gap(move c: Captions, gap: f64) -> Captions {
+    c.line_gap = gap
+    c
+}
+
+/// Set the rounded corner radius of caption background boxes.
+pub fn Captions.with_box_radius(move c: Captions, radius: f64) -> Captions {
+    c.box_radius = radius
+    c
+}
+
+fn caption_text_width(text: str, font_size: f64) -> f64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1u64 }
+    n.to_f64() * font_size * 0.56f64
+}
+
+fn place_line(indices: Vec<u64>, words: Vec<VttWord>, origin_x: f64, baseline: f64, line_no: u64, font_size: f64, anchor: str) -> (Vec<PlacedWord>, LineBox) {
+    let placed: Vec<PlacedWord> = Vec.new()
+    if indices.is_empty() {
+        return (placed, LineBox { x: origin_x, y: baseline, width: 0.0f64 })
+    }
+    let space = font_size * 0.28f64
+    let total: f64 = 0.0f64
+    for j in 0..indices.len() {
+        if j > 0u64 { total += space }
+        total += caption_text_width(words[indices[j]].text, font_size)
+    }
+    let start_x = if anchor == "start" { origin_x } else if anchor == "end" { origin_x - total } else { origin_x - total / 2.0f64 }
+    let cursor: f64 = start_x
+    for j in 0..indices.len() {
+        if j > 0u64 { cursor += space }
+        let ww = caption_text_width(words[indices[j]].text, font_size)
+        placed.push(PlacedWord {
+            index: indices[j],
+            text: words[indices[j]].text.clone(),
+            x: cursor,
+            y: baseline,
+            width: ww,
+            line: line_no,
+        })
+        cursor += ww
+    }
+    (placed, LineBox { x: start_x, y: baseline, width: total })
+}
+
+fn layout_caption_words(words: Vec<VttWord>, origin_x: f64, base_y: f64, font_size: f64, line_gap: f64, anchor: str, max_width: f64) -> (Vec<PlacedWord>, Vec<LineBox>) {
+    let placed: Vec<PlacedWord> = Vec.new()
+    let boxes: Vec<LineBox> = Vec.new()
+    let current: Vec<u64> = Vec.new()
+    let line_width: f64 = 0.0f64
+    let line_no: u64 = 0u64
+    let space = font_size * 0.28f64
+    for idx in 0..words.len() {
+        let ww = caption_text_width(words[idx].text, font_size)
+        let add = if current.is_empty() { ww } else { space + ww }
+        if !current.is_empty() && line_width + add > max_width {
+            let baseline = base_y + line_no.to_f64() * (font_size + line_gap)
+            let (pw, lb) = place_line(current.clone(), words, origin_x, baseline, line_no, font_size, anchor)
+            for p in move pw { placed.push(p) }
+            boxes.push(lb)
+            current = Vec.new()
+            line_width = 0.0f64
+            line_no += 1u64
+        }
+        current.push(idx)
+        if current.len() == 1u64 { line_width = ww } else { line_width += space + ww }
+    }
+    if !current.is_empty() {
+        let baseline = base_y + line_no.to_f64() * (font_size + line_gap)
+        let (pw, lb) = place_line(current.clone(), words, origin_x, baseline, line_no, font_size, anchor)
+        for p in move pw { placed.push(p) }
+        boxes.push(lb)
+    }
+    (placed, boxes)
+}
+
+fn split_word_progress(word: str, progress: f64) -> (str, str) {
+    let total: u64 = 0
+    for _ in word.chars() { total += 1u64 }
+    let p = if progress < 0.0f64 { 0.0f64 } else if progress > 1.0f64 { 1.0f64 } else { progress }
+    let cut = (p * total.to_f64()).to_u64()
+    let prefix: str = ""
+    let suffix: str = ""
+    let idx: u64 = 0
+    for cp in word.chars() {
+        if idx < cut { prefix.push_char(std.text.Char(cp)) }
+        else { suffix.push_char(std.text.Char(cp)) }
+        idx += 1u64
+    }
+    (prefix, suffix)
+}
+
+fn add_text_node(mut doc: SvgDocument, family: str, x: f64, y: f64, text: str, size: f64, fill: Color) {
+    if text.is_empty() { return }
+    let node = SvgNode.text(x, y, text, size, fill).with_attr("font-family", family.clone())
+    doc.children.push(node)
+}
+
+fn add_box(mut doc: SvgDocument, c: Captions, box: LineBox) {
+    if c.box_color.a == 0u8 { return }
+    let x = box.x - c.padding
+    let y = box.y - c.font_size * 0.95f64 - c.padding * 0.25f64
+    let w = box.width + c.padding * 2.0f64
+    let h = c.font_size * 1.2f64 + c.padding * 0.6f64
+    doc.children.push(SvgNode.rounded_rect(x, y, w, h, c.box_radius, c.box_color))
+}
+
+/// Render the active cue at `seconds` into an SVG document of the given size.
+pub fn Captions.frame(c: Captions, seconds: f64, width: u64, height: u64) -> SvgDocument {
+    let doc = SvgDocument.new(width, height)
+    let active = cue_at(c.cues, seconds)
+    let .Some(cue) = active else { return doc }
+    let words = cue_words(cue)
+    if words.is_empty() { return doc }
+    let t_ms = seconds * 1000.0f64
+    let active_idx: u64 = 0
+    let word_progress: f64 = 0.0f64
+    let found: bool = false
+    for i in 0..words.len() {
+        if t_ms >= words[i].start_ms && t_ms < words[i].end_ms {
+            active_idx = i
+            let span = words[i].end_ms - words[i].start_ms
+            word_progress = if span > 0.0f64 { (t_ms - words[i].start_ms) / span } else { 1.0f64 }
+            found = true
+            break
+        }
+    }
+    if !found {
+        if t_ms >= words[words.len() - 1u64].start_ms {
+            active_idx = words.len() - 1u64
+            word_progress = 1.0f64
+        } else {
+            active_idx = 0u64
+            word_progress = 0.0f64
+        }
+    }
+    let origin_x = if c.x >= 0.0f64 { c.x }
+        else if c.anchor == "start" { 40.0f64 }
+        else if c.anchor == "end" { width.to_f64() - 40.0f64 }
+        else { width.to_f64() / 2.0f64 }
+    let base_y = if c.y >= 0.0f64 { c.y } else { height.to_f64() - c.font_size * 1.5f64 - c.padding }
+    let max_width = if width.to_f64() > (c.padding * 4.0f64 + 40.0f64) { width.to_f64() - c.padding * 4.0f64 - 40.0f64 } else { width.to_f64() }
+
+    if c.mode is .Word {
+        let word = words[active_idx]
+        let ww = caption_text_width(word.text, c.font_size)
+        let start_x = if c.anchor == "start" { origin_x } else if c.anchor == "end" { origin_x - ww } else { origin_x - ww / 2.0f64 }
+        let box = LineBox { x: start_x, y: base_y, width: ww }
+        add_box(mut doc, c, box)
+        add_text_node(mut doc, c.font_family, start_x, base_y, word.text, c.font_size, c.color)
+        return doc
+    }
+
+    let (placed, boxes) = layout_caption_words(words.clone(), origin_x, base_y, c.font_size, c.line_gap, c.anchor, max_width)
+    for box in boxes {
+        add_box(mut doc, c, box)
+    }
+    for p in placed {
+        if c.mode is .Highlight {
+            let fill = if p.index == active_idx { c.highlight } else { c.color }
+            add_text_node(mut doc, c.font_family, p.x, p.y, p.text, c.font_size, fill)
+        } else if c.mode is .Reveal {
+            if p.index < active_idx {
+                add_text_node(mut doc, c.font_family, p.x, p.y, p.text, c.font_size, c.color)
+            } else if p.index == active_idx {
+                add_text_node(mut doc, c.font_family, p.x, p.y, p.text, c.font_size, c.highlight)
+            }
+        } else if c.mode is .Karaoke {
+            if p.index < active_idx {
+                add_text_node(mut doc, c.font_family, p.x, p.y, p.text, c.font_size, c.highlight)
+            } else if p.index > active_idx {
+                add_text_node(mut doc, c.font_family, p.x, p.y, p.text, c.font_size, c.color)
+            } else {
+                let (prefix, suffix) = split_word_progress(p.text, word_progress)
+                add_text_node(mut doc, c.font_family, p.x, p.y, prefix.clone(), c.font_size, c.highlight)
+                add_text_node(mut doc, c.font_family, p.x + caption_text_width(prefix, c.font_size), p.y, suffix, c.font_size, c.color)
+            }
+        }
+    }
+    doc
+}

@@ -1,0 +1,141 @@
+/// Native clip/media timing: trim, speed, reverse and looping map output time to
+/// source media time without touching the media decoder.
+namespace ffrblood
+
+/// A trimmed source interval played on the output timeline.
+@derive(Copy, Show)
+pub struct Clip {
+    /// First source second included in the clip.
+    pub start_seconds: f64
+    /// End source second (exclusive) of the clip.
+    pub end_seconds: f64
+    /// Output duration after speed scaling; 0 for empty clips.
+    pub duration_seconds: f64
+    /// Playback speed multiplier; non-positive speeds produce an empty clip.
+    pub speed: f64
+    /// Play source time backwards from `end_seconds`.
+    pub reverse: bool
+    /// Wrap output time past the end instead of returning None.
+    pub loop_: bool
+}
+
+/// Half-open output-time interval during which a clip or timed element is visible.
+@derive(Copy, Show)
+pub struct VisibleInterval {
+    /// Inclusive output start second.
+    pub start_seconds: f64
+    /// Exclusive output end second.
+    pub end_seconds: f64
+}
+
+priv fn span_duration(start_seconds: f64, end_seconds: f64, speed: f64) -> f64 {
+    if speed <= 0.0f64 || end_seconds <= start_seconds { return 0.0f64 }
+    (end_seconds - start_seconds) / speed
+}
+
+/// Create an untrimmed, forward, non-looping 1x clip for a source of `duration_seconds`.
+pub fn Clip.new(duration_seconds: f64) -> Clip {
+    let d: f64 = if duration_seconds > 0.0f64 { duration_seconds } else { 0.0f64 }
+    Clip {
+        start_seconds: 0.0f64,
+        end_seconds: d,
+        duration_seconds: d,
+        speed: 1.0f64,
+        reverse: false,
+        loop_: false,
+    }
+}
+
+/// Trim the source range to `[start_seconds, end_seconds)`, recomputing output duration.
+pub fn Clip.trim(c: Clip, start_seconds: f64, end_seconds: f64) -> Clip {
+    let s: f64 = if start_seconds < 0.0f64 { 0.0f64 } else { start_seconds }
+    let e: f64 = if end_seconds < s { s } else { end_seconds }
+    Clip {
+        start_seconds: s,
+        end_seconds: e,
+        duration_seconds: span_duration(s, e, c.speed),
+        ..c
+    }
+}
+
+/// Set playback speed. Output duration becomes source span divided by speed.
+pub fn Clip.with_speed(c: Clip, speed: f64) -> Clip {
+    let sp: f64 = if speed > 0.0f64 { speed } else { 0.0f64 }
+    Clip {
+        speed: sp,
+        duration_seconds: span_duration(c.start_seconds, c.end_seconds, sp),
+        ..c
+    }
+}
+
+/// Mark the clip as reversed; output time 0 maps to `end_seconds`.
+pub fn Clip.reverse(c: Clip) -> Clip {
+    Clip { reverse: true, ..c }
+}
+
+/// Enable looping: output time at or past the end wraps modulo duration.
+pub fn Clip.looping(c: Clip) -> Clip {
+    Clip { loop_: true, ..c }
+}
+
+/// Map output seconds to source seconds. Speed scales output time into source time.
+/// Negative/NaN output, empty clips (duration <= 0) and non-looping output at or past
+/// the end return None. Looping wraps output time modulo duration; non-looping output
+/// must be in `[0, duration)`. Reverse maps to `end - offset`, forward to
+/// `start + offset`.
+pub fn Clip.source_time_at(c: Clip, output_seconds: f64) -> Option<f64> {
+    if c.duration_seconds <= 0.0f64 || c.speed <= 0.0f64 { return .None }
+    if output_seconds.is_nan() || output_seconds < 0.0f64 { return .None }
+    let out: f64 = if c.loop_ {
+        output_seconds % c.duration_seconds
+    } else {
+        if output_seconds >= c.duration_seconds { return .None }
+        output_seconds
+    }
+    let offset: f64 = out * c.speed
+    if c.reverse {
+        .Some(c.end_seconds - offset)
+    } else {
+        .Some(c.start_seconds + offset)
+    }
+}
+
+/// True when the clip produces a source time at `output_seconds`.
+pub fn Clip.is_visible_at(c: Clip, output_seconds: f64) -> bool {
+    c.source_time_at(output_seconds).is_some()
+}
+
+/// Intersect a clip's output window `[0, duration)` with `[window_start, window_end)`.
+pub fn Clip.visible_interval(c: Clip, window_start: f64, window_end: f64) -> Option<VisibleInterval> {
+    if c.duration_seconds <= 0.0f64 { return .None }
+    let lo: f64 = if window_start < 0.0f64 { 0.0f64 } else { window_start }
+    let hi: f64 = if window_end > c.duration_seconds { c.duration_seconds } else { window_end }
+    if hi <= lo { return .None }
+    .Some(VisibleInterval { start_seconds: lo, end_seconds: hi })
+}
+
+/// Intersect a timed text range `[start_seconds, end_seconds)` with a visible window.
+pub fn text_visible_interval(text_start: f64, text_end: f64, window_start: f64, window_end: f64) -> Option<VisibleInterval> {
+    let lo: f64 = if text_start > window_start { text_start } else { window_start }
+    let hi: f64 = if text_end < window_end { text_end } else { window_end }
+    if hi <= lo { return .None }
+    .Some(VisibleInterval { start_seconds: lo, end_seconds: hi })
+}
+
+/// Clip playback duration as a resolved `Duration.Probed` value.
+pub fn Clip.to_duration(c: Clip) -> Duration {
+    Duration.Probed { seconds: c.duration_seconds }
+}
+
+/// Build a clip from a probed media duration in seconds.
+pub fn Clip.from_probed(seconds: f64) -> Clip {
+    Clip.new(seconds)
+}
+
+/// Probe a media file's duration in seconds (ffmpeg-free native container parsing).
+pub fn probe_duration(path: str) -> Result<f64, ProbeError> needs { std.sys.Fs } {
+    match probe_file(path) {
+        .Ok(info) => .Ok(info.duration_seconds),
+        .Err(err) => .Err(err),
+    }
+}

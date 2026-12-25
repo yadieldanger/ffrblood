@@ -1,0 +1,225 @@
+/// Tests for audio windows, DSP analysis and effects.
+namespace ffrblood
+
+fn make_tone(freq: f64, rate: u32, frames: u64) -> AudioData {
+    let samples: Vec<f32> = Vec.with_capacity(frames)
+    let f: u64 = 0u64
+    while f < frames {
+        let t: f64 = f.to_f64() / rate.to_f64()
+        let s: f64 = (2.0f64 * std.f64.PI * freq * t).sin()
+        samples.push(s.to_f32())
+        f += 1u64
+    }
+    AudioData { sample_rate: rate, channels: 1u16, samples }
+}
+
+fn audio_peak(a: AudioData) -> f64 {
+    let p: f64 = 0.0f64
+    for s in a.samples {
+        let v: f64 = s.to_f64()
+        let av: f64 = if v < 0.0f64 { -v } else { v }
+        if av > p { p = av }
+    }
+    p
+}
+
+fn audio_rms(a: AudioData) -> f64 {
+    if a.samples.len() == 0u64 { return 0.0f64 }
+    let sum: f64 = 0.0f64
+    for s in a.samples {
+        let v: f64 = s.to_f64()
+        sum += v * v
+    }
+    std.f64.sqrt(sum / a.samples.len().to_f64())
+}
+
+test "window shapes are symmetric with expected endpoints and hann sum" {
+    let h = hann(8u64)
+    assert h.len() == 8u64
+    assert h[0].abs() < 1.0e-12f64
+    assert h[7].abs() < 1.0e-12f64
+    assert (h[1] - h[6]).abs() < 1.0e-12f64
+    assert (h[3] - h[4]).abs() < 1.0e-12f64
+    let sum: f64 = 0.0f64
+    for v in h { sum += v }
+    assert (sum - 3.5f64).abs() < 1.0e-9f64
+
+    let hm = hamming(8u64)
+    assert (hm[0] - 0.08f64).abs() < 1.0e-9f64
+    assert (hm[0] - hm[7]).abs() < 1.0e-12f64
+    let bl = blackman(8u64)
+    assert bl[0].abs() < 1.0e-9f64
+    assert (bl[0] - bl[7]).abs() < 1.0e-12f64
+    let br = bartlett(5u64)
+    assert br[0].abs() < 1.0e-12f64
+    assert (br[2] - 1.0f64).abs() < 1.0e-12f64
+    let r = rectangular(4u64)
+    assert r[0] == 1.0f64 && r[3] == 1.0f64
+    let sn = sine(5u64)
+    assert sn[0].abs() < 1.0e-12f64
+    assert (sn[2] - 1.0f64).abs() < 1.0e-12f64
+
+    let src: Vec<f64> = Vec.new()
+    src.push(2.0f64)
+    src.push(4.0f64)
+    let applied = apply_window(src, rectangular(2u64))
+    assert applied.len() == 2u64
+    assert (applied[0] - 2.0f64).abs() < 1.0e-12f64
+    assert (applied[1] - 4.0f64).abs() < 1.0e-12f64
+}
+
+test "fft of a pure sine peaks at the right bin" {
+    let n: u64 = 64u64
+    let target: u64 = 8u64
+    let samples: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let x: f64 = 2.0f64 * std.f64.PI * target.to_f64() * i.to_f64() / n.to_f64()
+        samples.push(x.sin())
+        i += 1u64
+    }
+    let bins = fft(samples)
+    assert bins.len() == n
+    let best_bin: u64 = 0u64
+    let best_mag: f64 = -1.0f64
+    let k: u64 = 1u64
+    while k <= n / 2u64 {
+        let re: f64 = bins[k].0
+        let im: f64 = bins[k].1
+        let mag: f64 = std.f64.sqrt(re * re + im * im)
+        if mag > best_mag {
+            best_mag = mag
+            best_bin = k
+        }
+        k += 1u64
+    }
+    assert best_bin == target
+    assert (best_mag - n.to_f64() / 2.0f64).abs() < 1.0e-6f64
+    // Sample rate 64 Hz => bin 8 is 8 Hz.
+    let hz = peak_frequency(samples, 64.0f64)
+    assert (hz - 8.0f64).abs() < 0.01f64
+}
+
+test "parseval energy identity holds for an FFT" {
+    let n: u64 = 32u64
+    let samples: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let x: f64 = (3.0f64 * 2.0f64 * std.f64.PI * i.to_f64() / n.to_f64()).sin()
+            + 0.5f64 * (7.0f64 * 2.0f64 * std.f64.PI * i.to_f64() / n.to_f64()).cos()
+        samples.push(x)
+        i += 1u64
+    }
+    let time_energy: f64 = 0.0f64
+    for s in samples { time_energy += s * s }
+    let bins = fft(samples)
+    let freq_energy: f64 = 0.0f64
+    for b in bins {
+        let re: f64 = b.0
+        let im: f64 = b.1
+        freq_energy += re * re + im * im
+    }
+    let want: f64 = time_energy * n.to_f64()
+    assert (freq_energy - want).abs() < 1.0e-6f64 * want
+}
+
+test "dbfs, rms, peak, zero crossings and envelope helpers" {
+    assert (to_dbfs(1.0f64)).abs() < 1.0e-9f64
+    assert (to_dbfs(0.5f64) - (-6.020599913279624f64)).abs() < 1.0e-9f64
+    assert to_dbfs(0.0f64) == -120.0f64
+    assert (to_dbfs(-1.0f64)).abs() < 1.0e-9f64
+
+    let s: Vec<f64> = Vec.new()
+    s.push(0.5f64)
+    s.push(-0.5f64)
+    s.push(0.5f64)
+    s.push(-0.5f64)
+    assert (rms(s) - 0.5f64).abs() < 1.0e-12f64
+    assert (peak(s) - 0.5f64).abs() < 1.0e-12f64
+    assert (zero_crossing_rate(s) - 1.0f64).abs() < 1.0e-12f64
+    assert (loudness_rms_dbfs(s) - to_dbfs(0.5f64)).abs() < 1.0e-12f64
+    let env = envelope(s, 2u64)
+    assert env.len() == 2u64
+    assert (env[0] - 0.5f64).abs() < 1.0e-12f64 && (env[1] - 0.5f64).abs() < 1.0e-12f64
+}
+
+test "lowpass attenuates highs more than lows and highpass is opposite" {
+    let low = make_tone(200.0f64, 44100u32, 4096u64)
+    let high = make_tone(8000.0f64, 44100u32, 4096u64)
+    let low_lp = lowpass(low, 1000.0f64)
+    let high_lp = lowpass(high, 1000.0f64)
+    let low_ratio = audio_rms(low_lp) / audio_rms(low)
+    let high_ratio = audio_rms(high_lp) / audio_rms(high)
+    assert low_ratio > high_ratio * 2.0f64
+    assert low_ratio > 0.5f64
+
+    let low_hp = highpass(low, 1000.0f64)
+    let high_hp = highpass(high, 1000.0f64)
+    let low_hp_ratio = audio_rms(low_hp) / audio_rms(low)
+    let high_hp_ratio = audio_rms(high_hp) / audio_rms(high)
+    assert high_hp_ratio > low_hp_ratio * 2.0f64
+}
+
+test "echo extends the tail by the delay length" {
+    let src = make_tone(440.0f64, 1000u32, 100u64)
+    let out = echo(src, 0.05f64, 0.5f64, 0.5f64)
+    assert out.frames() == 150u64
+    assert out.channels == 1u16
+    let tail: Vec<f32> = Vec.with_capacity(50u64)
+    let i: u64 = 100u64
+    while i < out.samples.len() {
+        tail.push(out.samples[i])
+        i += 1u64
+    }
+    assert tail.len() == 50u64
+}
+
+test "compressor reduces loud peaks" {
+    let src = make_tone(440.0f64, 8000u32, 1600u64)
+    let before = audio_peak(src)
+    let out = compressor(src, -20.0f64, 4.0f64)
+    let after = audio_peak(out)
+    assert before > 0.9f64
+    assert after < before * 0.5f64
+    assert after > 0.05f64
+}
+
+test "resample length scales with the new rate and clamps work" {
+    let src = make_tone(440.0f64, 1000u32, 100u64)
+    let up = resample_linear(src, 2000u32)
+    assert up.frames() == 200u64
+    assert up.sample_rate == 2000u32
+    let down = resample_linear(src, 500u32)
+    assert down.frames() == 50u64
+    assert down.sample_rate == 500u32
+
+    let loud = AudioData { sample_rate: 8000u32, channels: 1u16, samples: Vec.new() }
+    assert loud.frames() == 0u64
+    let crushed = bitcrush(make_tone(440.0f64, 8000u32, 64u64), 3u32)
+    assert crushed.samples.len() == 64u64
+    let clipped = hard_clip(make_tone(440.0f64, 8000u32, 64u64), 0.25f64)
+    assert audio_peak(clipped) <= 0.25f64 + 1.0e-6f64
+    let driven = distortion(make_tone(440.0f64, 8000u32, 64u64), 5.0f64)
+    assert driven.samples.len() == 64u64
+    let trem = tremolo(make_tone(440.0f64, 8000u32, 800u64), 4.0f64, 0.5f64)
+    assert trem.samples.len() == 800u64
+}
+
+test "spectrum_at on a generated AudioData finds the tone" {
+    let rate: u32 = 8000u32
+    let frames: u64 = 1024u64
+    let tone = make_tone(500.0f64, rate, frames)
+    let spec = spectrum_at(tone, 0.0f64, 0.128f64)
+    assert spec.len() == 513u64
+    let best: u64 = 0u64
+    let best_mag: f64 = -1.0f64
+    let k: u64 = 1u64
+    while k < spec.len() {
+        if spec[k] > best_mag {
+            best_mag = spec[k]
+            best = k
+        }
+        k += 1u64
+    }
+    assert best == 64u64
+}

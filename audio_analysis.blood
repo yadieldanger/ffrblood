@@ -1,0 +1,321 @@
+/// Pure-Blood DSP analysis: radix-2 FFT, magnitude spectra, peak/RMS/decibel
+/// helpers, envelopes, and per-channel/per-frame analysis over `AudioData`.
+namespace ffrblood
+
+priv fn next_power_of_two(n: u64) -> u64 {
+    if n <= 1u64 { return 1u64 }
+    let p: u64 = 1u64
+    while p < n { p = p * 2u64 }
+    p
+}
+
+/// Radix-2 Cooley-Tukey complex FFT over a real signal. The input is zero-padded
+/// to the next power of two; returns `(re, im)` pairs for all bins.
+pub fn fft(samples: [f64]) -> Vec<(f64, f64)> {
+    let n: u64 = next_power_of_two(samples.len())
+    let re: Vec<f64> = Vec.with_capacity(n)
+    let im: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        re.push(if i < samples.len() { samples[i] } else { 0.0f64 })
+        im.push(0.0f64)
+        i += 1u64
+    }
+    // Bit-reversal permutation.
+    let j: u64 = 0u64
+    i = 0u64
+    while i < n {
+        if i < j {
+            let tr: f64 = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti: f64 = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+        let bit: u64 = n >> 1u64
+        while bit > 0u64 && (j & bit) != 0u64 {
+            j ^= bit
+            bit >>= 1u64
+        }
+        j ^= bit
+        i += 1u64
+    }
+    // Butterfly stages.
+    let len: u64 = 2u64
+    while len <= n {
+        let ang: f64 = -2.0f64 * std.f64.PI / len.to_f64()
+        let wlen_re: f64 = ang.cos()
+        let wlen_im: f64 = ang.sin()
+        let half: u64 = len / 2u64
+        let start: u64 = 0u64
+        while start < n {
+            let w_re: f64 = 1.0f64
+            let w_im: f64 = 0.0f64
+            let k: u64 = 0u64
+            while k < half {
+                let a: u64 = start + k
+                let b: u64 = a + half
+                let u_re: f64 = re[a]
+                let u_im: f64 = im[a]
+                let v_re: f64 = re[b] * w_re - im[b] * w_im
+                let v_im: f64 = re[b] * w_im + im[b] * w_re
+                re[a] = u_re + v_re
+                im[a] = u_im + v_im
+                re[b] = u_re - v_re
+                im[b] = u_im - v_im
+                let nw_re: f64 = w_re * wlen_re - w_im * wlen_im
+                let nw_im: f64 = w_re * wlen_im + w_im * wlen_re
+                w_re = nw_re
+                w_im = nw_im
+                k += 1u64
+            }
+            start += len
+        }
+        len = len * 2u64
+    }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n)
+    i = 0u64
+    while i < n {
+        out.push((re[i], im[i]))
+        i += 1u64
+    }
+    out
+}
+
+/// Complex FFT on separate real/imaginary arrays, zero-padded to the next power of two.
+pub fn fft_complex(real: [f64], imag: [f64]) -> Vec<(f64, f64)> {
+    let m: u64 = if real.len() >= imag.len() { real.len() } else { imag.len() }
+    let n: u64 = next_power_of_two(m)
+    let re: Vec<f64> = Vec.with_capacity(n)
+    let im: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        re.push(if i < real.len() { real[i] } else { 0.0f64 })
+        im.push(if i < imag.len() { imag[i] } else { 0.0f64 })
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    i = 0u64
+    while i < n {
+        if i < j {
+            let tr: f64 = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti: f64 = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+        let bit: u64 = n >> 1u64
+        while bit > 0u64 && (j & bit) != 0u64 {
+            j ^= bit
+            bit >>= 1u64
+        }
+        j ^= bit
+        i += 1u64
+    }
+    let len: u64 = 2u64
+    while len <= n {
+        let ang: f64 = -2.0f64 * std.f64.PI / len.to_f64()
+        let wlen_re: f64 = ang.cos()
+        let wlen_im: f64 = ang.sin()
+        let half: u64 = len / 2u64
+        let start: u64 = 0u64
+        while start < n {
+            let w_re: f64 = 1.0f64
+            let w_im: f64 = 0.0f64
+            let k: u64 = 0u64
+            while k < half {
+                let a: u64 = start + k
+                let b: u64 = a + half
+                let u_re: f64 = re[a]
+                let u_im: f64 = im[a]
+                let v_re: f64 = re[b] * w_re - im[b] * w_im
+                let v_im: f64 = re[b] * w_im + im[b] * w_re
+                re[a] = u_re + v_re
+                im[a] = u_im + v_im
+                re[b] = u_re - v_re
+                im[b] = u_im - v_im
+                let nw_re: f64 = w_re * wlen_re - w_im * wlen_im
+                let nw_im: f64 = w_re * wlen_im + w_im * wlen_re
+                w_re = nw_re
+                w_im = nw_im
+                k += 1u64
+            }
+            start += len
+        }
+        len = len * 2u64
+    }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n)
+    i = 0u64
+    while i < n {
+        out.push((re[i], im[i]))
+        i += 1u64
+    }
+    out
+}
+
+/// Unnormalized magnitude spectrum of the windowed signal, bins 0..=N/2.
+/// An empty window leaves the samples unwindowed.
+pub fn magnitude_spectrum(samples: [f64], window: [f64]) -> Vec<f64> {
+    if samples.len() == 0u64 { return Vec.new() }
+    let windowed: Vec<f64> = if window.len() > 0u64 {
+        apply_window(samples, window)
+    } else {
+        let copy: Vec<f64> = Vec.with_capacity(samples.len())
+        for s in samples { copy.push(s) }
+        copy
+    }
+    let bins = fft(windowed)
+    let half: u64 = bins.len() / 2u64 + 1u64
+    let out: Vec<f64> = Vec.with_capacity(half)
+    let i: u64 = 0u64
+    while i < half {
+        let re: f64 = bins[i].0
+        let im: f64 = bins[i].1
+        out.push(std.f64.sqrt(re * re + im * im))
+        i += 1u64
+    }
+    out
+}
+
+/// Dominant non-DC frequency in Hz, using a Hann-windowed FFT. Returns 0 for
+/// empty or silent input.
+pub fn peak_frequency(samples: [f64], sample_rate: f64) -> f64 {
+    if samples.len() == 0u64 || sample_rate <= 0.0f64 { return 0.0f64 }
+    let n: u64 = next_power_of_two(samples.len())
+    let spec = magnitude_spectrum(samples, hann(samples.len()))
+    if spec.len() <= 1u64 { return 0.0f64 }
+    let best_bin: u64 = 1u64
+    let best_mag: f64 = -1.0f64
+    let i: u64 = 1u64
+    while i < spec.len() {
+        if spec[i] > best_mag {
+            best_mag = spec[i]
+            best_bin = i
+        }
+        i += 1u64
+    }
+    if best_mag <= 0.0f64 { return 0.0f64 }
+    best_bin.to_f64() * sample_rate / n.to_f64()
+}
+
+/// Fraction of adjacent sample pairs where the signal changes sign, in 0..1.
+pub fn zero_crossing_rate(samples: [f64]) -> f64 {
+    if samples.len() < 2u64 { return 0.0f64 }
+    let count: u64 = 0u64
+    let i: u64 = 1u64
+    while i < samples.len() {
+        let a: f64 = samples[i - 1u64]
+        let b: f64 = samples[i]
+        if (a < 0.0f64 && b >= 0.0f64) || (a >= 0.0f64 && b < 0.0f64) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count.to_f64() / (samples.len() - 1u64).to_f64()
+}
+
+/// Root-mean-square amplitude of the samples.
+pub fn rms(samples: [f64]) -> f64 {
+    if samples.len() == 0u64 { return 0.0f64 }
+    let sum: f64 = 0.0f64
+    for s in samples {
+        sum += s * s
+    }
+    std.f64.sqrt(sum / samples.len().to_f64())
+}
+
+/// Peak absolute amplitude of the samples.
+pub fn peak(samples: [f64]) -> f64 {
+    let p: f64 = 0.0f64
+    for s in samples {
+        let a: f64 = if s < 0.0f64 { -s } else { s }
+        if a > p { p = a }
+    }
+    p
+}
+
+/// Convert a linear amplitude to dBFS with a -120 dB floor.
+pub fn to_dbfs(amplitude: f64) -> f64 {
+    let a: f64 = if amplitude < 0.0f64 { -amplitude } else { amplitude }
+    if a.is_nan() || a <= 1.0e-6f64 { return -120.0f64 }
+    let db: f64 = 20.0f64 * a.log10()
+    if db < -120.0f64 { -120.0f64 } else { db }
+}
+
+/// RMS loudness of the samples expressed in dBFS (floored at -120).
+pub fn loudness_rms_dbfs(samples: [f64]) -> f64 {
+    to_dbfs(rms(samples))
+}
+
+/// Peak absolute amplitude per block of `block_size` samples; a trailing partial
+/// block is included. `block_size` is clamped to at least 1.
+pub fn envelope(samples: [f64], block_size: u64) -> Vec<f64> {
+    let bs: u64 = if block_size == 0u64 { 1u64 } else { block_size }
+    let out: Vec<f64> = Vec.with_capacity((samples.len() + bs - 1u64) / bs)
+    let start: u64 = 0u64
+    while start < samples.len() {
+        let end: u64 = if start + bs < samples.len() { start + bs } else { samples.len() }
+        let block_peak: f64 = 0.0f64
+        let i: u64 = start
+        while i < end {
+            let a: f64 = if samples[i] < 0.0f64 { -samples[i] } else { samples[i] }
+            if a > block_peak { block_peak = a }
+            i += 1u64
+        }
+        out.push(block_peak)
+        start = end
+    }
+    out
+}
+
+/// RMS of a single channel over all frames (0 when the channel is out of range).
+pub fn channel_rms(audio: AudioData, channel: u64) -> f64 {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    if ch == 0u64 || channel >= ch || nf == 0u64 { return 0.0f64 }
+    let sum: f64 = 0.0f64
+    let f: u64 = 0u64
+    while f < nf {
+        let v: f64 = audio.samples[f * ch + channel].to_f64()
+        sum += v * v
+        f += 1u64
+    }
+    std.f64.sqrt(sum / nf.to_f64())
+}
+
+/// Magnitude spectrum of the mono-mixed window [seconds, seconds + window_seconds),
+/// using a Hann window. Returns an empty vector for empty/out-of-range windows.
+pub fn spectrum_at(audio: AudioData, seconds: f64, window_seconds: f64) -> Vec<f64> {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    let rate: f64 = audio.sample_rate.to_f64()
+    if ch == 0u64 || nf == 0u64 || rate <= 0.0f64 || window_seconds <= 0.0f64 {
+        return Vec.new()
+    }
+    let start: u64 = clamp_frame(seconds * rate, nf)
+    let end: u64 = clamp_frame((seconds + window_seconds) * rate, nf)
+    if end <= start { return Vec.new() }
+    let count: u64 = end - start
+    let mono: Vec<f64> = Vec.with_capacity(count)
+    let f: u64 = start
+    while f < end {
+        let base: u64 = f * ch
+        let sum: f64 = 0.0f64
+        let c: u64 = 0u64
+        while c < ch {
+            sum += audio.samples[base + c].to_f64()
+            c += 1u64
+        }
+        mono.push(sum / ch.to_f64())
+        f += 1u64
+    }
+    magnitude_spectrum(mono, hann(mono.len()))
+}
+
+priv fn clamp_frame(raw: f64, total: u64) -> u64 {
+    if raw <= 0.0f64 { return 0u64 }
+    if raw >= total.to_f64() { return total }
+    raw.to_u64()
+}

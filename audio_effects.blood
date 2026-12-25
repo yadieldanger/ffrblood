@@ -1,0 +1,250 @@
+/// Deterministic audio effects operating on `AudioData` and returning new buffers.
+/// All outputs are clamped to -1..1 and handle zero-channel/empty input safely.
+namespace ffrblood
+
+priv fn fx_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn fx_copy(audio: AudioData) -> AudioData {
+    AudioData {
+        sample_rate: audio.sample_rate,
+        channels: audio.channels,
+        samples: audio.samples.clone(),
+    }
+}
+
+/// One-pole low-pass filter with per-channel state. Cutoff is clamped to
+/// (0, 0.499 * sample_rate); non-positive cutoff produces silence.
+pub fn lowpass(audio: AudioData, cutoff_hz: f64) -> AudioData {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    let rate: f64 = audio.sample_rate.to_f64()
+    if ch == 0u64 || nf == 0u64 || rate <= 0.0f64 { return fx_copy(audio) }
+    let fc: f64 = fx_clamp(cutoff_hz, 0.0f64, rate * 0.499f64)
+    let alpha: f64 = 2.0f64 * std.f64.PI * fc / (rate + 2.0f64 * std.f64.PI * fc)
+    let state: Vec<f64> = Vec.with_capacity(ch)
+    let c0: u64 = 0u64
+    while c0 < ch {
+        state.push(0.0f64)
+        c0 += 1u64
+    }
+    let out: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    let f: u64 = 0u64
+    while f < nf {
+        let base: u64 = f * ch
+        let c: u64 = 0u64
+        while c < ch {
+            let x: f64 = audio.samples[base + c].to_f64()
+            let y: f64 = state[c] + alpha * (x - state[c])
+            state[c] = y
+            out.push(fx_clamp(y, -1.0f64, 1.0f64).to_f32())
+            c += 1u64
+        }
+        f += 1u64
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+/// One-pole high-pass filter (input minus one-pole low-pass) with per-channel state.
+/// Cutoff is clamped to (0, 0.499 * sample_rate).
+pub fn highpass(audio: AudioData, cutoff_hz: f64) -> AudioData {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    let rate: f64 = audio.sample_rate.to_f64()
+    if ch == 0u64 || nf == 0u64 || rate <= 0.0f64 { return fx_copy(audio) }
+    let fc: f64 = fx_clamp(cutoff_hz, 0.0f64, rate * 0.499f64)
+    let alpha: f64 = 2.0f64 * std.f64.PI * fc / (rate + 2.0f64 * std.f64.PI * fc)
+    let state: Vec<f64> = Vec.with_capacity(ch)
+    let c0: u64 = 0u64
+    while c0 < ch {
+        state.push(0.0f64)
+        c0 += 1u64
+    }
+    let out: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    let f: u64 = 0u64
+    while f < nf {
+        let base: u64 = f * ch
+        let c: u64 = 0u64
+        while c < ch {
+            let x: f64 = audio.samples[base + c].to_f64()
+            let lp: f64 = state[c] + alpha * (x - state[c])
+            state[c] = lp
+            let y: f64 = x - lp
+            out.push(fx_clamp(y, -1.0f64, 1.0f64).to_f32())
+            c += 1u64
+        }
+        f += 1u64
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+/// Feedback echo. `mix` is the wet level (0..1), `feedback` is clamped to 0..0.99.
+/// The output is extended by `round(delay_seconds * sample_rate)` frames of tail.
+pub fn echo(audio: AudioData, delay_seconds: f64, feedback: f64, mix: f64) -> AudioData {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    let rate: f64 = audio.sample_rate.to_f64()
+    if ch == 0u64 || nf == 0u64 || rate <= 0.0f64 { return fx_copy(audio) }
+    let raw_delay: f64 = delay_seconds * rate
+    if raw_delay <= 0.0f64 { return fx_copy(audio) }
+    let delay: u64 = raw_delay.round().to_u64()
+    if delay == 0u64 { return fx_copy(audio) }
+    let fb: f64 = fx_clamp(feedback, 0.0f64, 0.99f64)
+    let wet: f64 = fx_clamp(mix, 0.0f64, 1.0f64)
+    let ring: Vec<f64> = Vec.with_capacity(delay * ch)
+    let n0: u64 = delay * ch
+    let i0: u64 = 0u64
+    while i0 < n0 {
+        ring.push(0.0f64)
+        i0 += 1u64
+    }
+    let out_frames: u64 = nf + delay
+    let out: Vec<f32> = Vec.with_capacity(out_frames * ch)
+    let f: u64 = 0u64
+    while f < out_frames {
+        let pos: u64 = (f % delay) * ch
+        let base: u64 = f * ch
+        let c: u64 = 0u64
+        while c < ch {
+            let dry: f64 = if f < nf { audio.samples[base + c].to_f64() } else { 0.0f64 }
+            let delayed: f64 = ring[pos + c]
+            let y: f64 = dry + wet * delayed
+            ring[pos + c] = dry + fb * delayed
+            out.push(fx_clamp(y, -1.0f64, 1.0f64).to_f32())
+            c += 1u64
+        }
+        f += 1u64
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+/// Amplitude-modulating tremolo. `depth` is clamped to 0..1 and `rate_hz` to >= 0.
+pub fn tremolo(audio: AudioData, rate_hz: f64, depth: f64) -> AudioData {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    let rate: f64 = audio.sample_rate.to_f64()
+    if ch == 0u64 || nf == 0u64 || rate <= 0.0f64 { return fx_copy(audio) }
+    let hz: f64 = if rate_hz < 0.0f64 { 0.0f64 } else { rate_hz }
+    let d: f64 = fx_clamp(depth, 0.0f64, 1.0f64)
+    let out: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    let f: u64 = 0u64
+    while f < nf {
+        let t: f64 = f.to_f64() / rate
+        let lfo: f64 = 0.5f64 - 0.5f64 * (2.0f64 * std.f64.PI * hz * t).cos()
+        let gain: f64 = 1.0f64 - d * lfo
+        let base: u64 = f * ch
+        let c: u64 = 0u64
+        while c < ch {
+            let y: f64 = audio.samples[base + c].to_f64() * gain
+            out.push(fx_clamp(y, -1.0f64, 1.0f64).to_f32())
+            c += 1u64
+        }
+        f += 1u64
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+/// Sample-level dynamics compressor: peaks above `threshold_db` are reduced by `ratio`.
+/// Ratio is clamped to >= 1 and threshold to <= 0 dBFS.
+pub fn compressor(audio: AudioData, threshold_db: f64, ratio: f64) -> AudioData {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    if ch == 0u64 || nf == 0u64 { return fx_copy(audio) }
+    let th: f64 = if threshold_db > 0.0f64 { 0.0f64 } else if threshold_db < -120.0f64 { -120.0f64 } else { threshold_db }
+    let r: f64 = if ratio < 1.0f64 { 1.0f64 } else { ratio }
+    let thresh_lin: f64 = std.f64.pow(10.0f64, th / 20.0f64)
+    let out: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    let f: u64 = 0u64
+    while f < nf {
+        let base: u64 = f * ch
+        let c: u64 = 0u64
+        while c < ch {
+            let x: f64 = audio.samples[base + c].to_f64()
+            let a: f64 = if x < 0.0f64 { -x } else { x }
+            let y: f64 = if a > thresh_lin && a > 0.0f64 {
+                let level_db: f64 = 20.0f64 * a.log10()
+                let out_db: f64 = th + (level_db - th) / r
+                let gain: f64 = std.f64.pow(10.0f64, (out_db - level_db) / 20.0f64)
+                x * gain
+            } else { x }
+            out.push(fx_clamp(y, -1.0f64, 1.0f64).to_f32())
+            c += 1u64
+        }
+        f += 1u64
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+/// Quantize samples to a reduced bit depth (1..24 bits).
+pub fn bitcrush(audio: AudioData, bits: u32) -> AudioData {
+    let b: u32 = if bits < 1u32 { 1u32 } else if bits > 24u32 { 24u32 } else { bits }
+    let levels: f64 = std.f64.pow(2.0f64, b.to_f64()) - 1.0f64
+    let out: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    for s in audio.samples {
+        let v: f64 = fx_clamp(s.to_f64(), -1.0f64, 1.0f64)
+        let q: f64 = std.f64.floor(v * levels + 0.5f64) / levels
+        out.push(fx_clamp(q, -1.0f64, 1.0f64).to_f32())
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+/// Soft-clipping distortion using tanh, normalized so full-scale input stays full-scale.
+pub fn distortion(audio: AudioData, drive: f64) -> AudioData {
+    if drive <= 0.0f64 { return fx_copy(audio) }
+    let d: f64 = if drive > 100.0f64 { 100.0f64 } else { drive }
+    let denom: f64 = std.f64.tanh(d)
+    let out: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    for s in audio.samples {
+        let y: f64 = std.f64.tanh(s.to_f64() * d) / denom
+        out.push(fx_clamp(y, -1.0f64, 1.0f64).to_f32())
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+/// Linear-interpolation resampler. Frame count scales by `new_rate / sample_rate`
+/// (rounded to nearest), preserving channel count.
+pub fn resample_linear(audio: AudioData, new_rate: u32) -> AudioData {
+    let ch: u64 = audio.channels.to_u64()
+    let nf: u64 = audio.frames()
+    if ch == 0u64 || nf == 0u64 { return fx_copy(audio) }
+    if audio.sample_rate == 0u32 || new_rate == 0u32 || audio.sample_rate == new_rate {
+        return fx_copy(audio)
+    }
+    let old_rate_f: f64 = audio.sample_rate.to_f64()
+    let new_rate_f: f64 = new_rate.to_f64()
+    let out_frames: u64 = (nf.to_f64() * new_rate_f / old_rate_f).round().to_u64()
+    if out_frames == 0u64 { return fx_copy(audio) }
+    let out: Vec<f32> = Vec.with_capacity(out_frames * ch)
+    let i: u64 = 0u64
+    while i < out_frames {
+        let src: f64 = i.to_f64() * old_rate_f / new_rate_f
+        let mut_i0: u64 = src.to_u64()
+        if mut_i0 >= nf { mut_i0 = nf - 1u64 }
+        let i1: u64 = if mut_i0 + 1u64 < nf { mut_i0 + 1u64 } else { nf - 1u64 }
+        let frac: f64 = src - mut_i0.to_f64()
+        let base0: u64 = mut_i0 * ch
+        let base1: u64 = i1 * ch
+        let c: u64 = 0u64
+        while c < ch {
+            let a: f64 = audio.samples[base0 + c].to_f64()
+            let b: f64 = audio.samples[base1 + c].to_f64()
+            let v: f64 = a + (b - a) * frac
+            out.push(fx_clamp(v, -1.0f64, 1.0f64).to_f32())
+            c += 1u64
+        }
+        i += 1u64
+    }
+    AudioData { sample_rate: new_rate, channels: audio.channels, samples: out }
+}
+
+/// Hard clip samples to +/- `ceiling`. The ceiling is clamped to 0..1.
+pub fn hard_clip(audio: AudioData, ceiling: f64) -> AudioData {
+    let c: f64 = fx_clamp(ceiling, 0.0f64, 1.0f64)
+    let out: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    for s in audio.samples {
+        let v: f64 = fx_clamp(s.to_f64(), -c, c)
+        out.push(v.to_f32())
+    }
+    AudioData { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}

@@ -1,0 +1,107 @@
+/// Windowing functions for spectral analysis. All windows are symmetric with
+/// length `n` and endpoints computed from `i / (n - 1)`.
+namespace ffrblood
+
+priv fn window_scale(n: u64) -> f64 {
+    if n <= 1u64 { 1.0f64 } else { (n - 1u64).to_f64() }
+}
+
+/// Symmetric Hann window: 0.5 * (1 - cos(2*pi*i/(n-1))). Length 1 returns [1.0].
+pub fn hann(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    if n == 0u64 { return out }
+    if n == 1u64 { out.push(1.0f64); return out }
+    let den: f64 = window_scale(n)
+    let i: u64 = 0u64
+    while i < n {
+        let x: f64 = 2.0f64 * std.f64.PI * i.to_f64() / den
+        out.push(0.5f64 * (1.0f64 - x.cos()))
+        i += 1u64
+    }
+    out
+}
+
+/// Symmetric Hamming window: 0.54 - 0.46*cos(2*pi*i/(n-1)).
+pub fn hamming(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    if n == 0u64 { return out }
+    if n == 1u64 { out.push(1.0f64); return out }
+    let den: f64 = window_scale(n)
+    let i: u64 = 0u64
+    while i < n {
+        let x: f64 = 2.0f64 * std.f64.PI * i.to_f64() / den
+        out.push(0.54f64 - 0.46f64 * x.cos())
+        i += 1u64
+    }
+    out
+}
+
+/// Symmetric Blackman window: 0.42 - 0.5*cos(x) + 0.08*cos(2x).
+pub fn blackman(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    if n == 0u64 { return out }
+    if n == 1u64 { out.push(1.0f64); return out }
+    let den: f64 = window_scale(n)
+    let i: u64 = 0u64
+    while i < n {
+        let x: f64 = 2.0f64 * std.f64.PI * i.to_f64() / den
+        out.push(0.42f64 - 0.5f64 * x.cos() + 0.08f64 * (2.0f64 * x).cos())
+        i += 1u64
+    }
+    out
+}
+
+/// Symmetric Bartlett (triangular) window peaking at 1 in the center.
+pub fn bartlett(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    if n == 0u64 { return out }
+    if n == 1u64 { out.push(1.0f64); return out }
+    let den: f64 = window_scale(n)
+    let i: u64 = 0u64
+    while i < n {
+        let t: f64 = i.to_f64() / den
+        let tri: f64 = if t <= 0.5f64 { 2.0f64 * t } else { 2.0f64 - 2.0f64 * t }
+        out.push(tri)
+        i += 1u64
+    }
+    out
+}
+
+/// Rectangular (boxcar) window of all ones.
+pub fn rectangular(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(1.0f64)
+        i += 1u64
+    }
+    out
+}
+
+/// Symmetric sine window: sin(pi*i/(n-1)).
+pub fn sine(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    if n == 0u64 { return out }
+    if n == 1u64 { out.push(1.0f64); return out }
+    let den: f64 = window_scale(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push((std.f64.PI * i.to_f64() / den).sin())
+        i += 1u64
+    }
+    out
+}
+
+/// Multiply samples by a window element-wise. The result has the sample count;
+/// samples beyond the window length are passed through unchanged.
+pub fn apply_window(samples: [f64], window: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(samples.len())
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let s: f64 = samples[i]
+        let v: f64 = if i < window.len() { s * window[i] } else { s }
+        out.push(v)
+        i += 1u64
+    }
+    out
+}

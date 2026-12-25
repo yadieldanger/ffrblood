@@ -1,0 +1,497 @@
+/// Native WebVTT parser and cue-text styling helpers. Replaces upstream's `webvtt-parser`
+/// crate for captions: cue parsing, timestamps, settings, inline tags and per-word timing.
+namespace ffrblood
+
+/// Parser failure with a short diagnostic message.
+@derive(Eq, Show)
+pub enum VttError {
+    MalformedHeader { message: str },
+    MissingArrow { line: u64 },
+    BadTimestamp { text: str },
+    MalformedCue { message: str },
+    BadSettings { message: str },
+}
+
+/// Cue display settings parsed from the timing line after the end timestamp.
+@derive(Eq, Show)
+pub struct VttSettings {
+    pub line: Option<f64>,
+    pub position: Option<f64>,
+    pub size: Option<f64>,
+    pub align: str,
+    pub vertical: str,
+}
+
+/// One parsed WebVTT cue. `text` holds the raw payload (tags and inline timestamps intact).
+@derive(Eq, Show)
+pub struct VttCue {
+    pub start_ms: f64,
+    pub end_ms: f64,
+    pub text: str,
+    pub settings: VttSettings,
+}
+
+/// Resolved character range and active inline style in plain cue text.
+@derive(Eq, Show)
+pub struct VttStyle {
+    pub start_char: u64,
+    pub end_char: u64,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub class: str,
+}
+
+/// One plain-text word with derived timing in milliseconds.
+@derive(Eq, Show)
+pub struct VttWord {
+    pub text: str,
+    pub start_ms: f64,
+    pub end_ms: f64,
+}
+
+fn split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur: str = ""
+    for cp in text.chars() {
+        if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 {
+            if !cur.is_empty() { out.push(cur.clone()); cur = "".clone() }
+        } else {
+            cur.push_char(std.text.Char(cp))
+        }
+    }
+    if !cur.is_empty() { out.push(cur.clone()) }
+    out
+}
+
+fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1u64 }
+    n
+}
+
+fn all_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for cp in text.chars() {
+        if cp < 48u32 || cp > 57u32 { return false }
+    }
+    true
+}
+
+fn strip_bom(source: str) -> str {
+    let b = std.bytes.of_str(source)
+    if b.len() >= 3u64 && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 {
+        return source[3u64..source.len()].clone()
+    }
+    source.clone()
+}
+
+/// Parse a WebVTT timestamp (`hh:mm:ss.mmm` or `mm:ss.mmm`) into seconds.
+pub fn parse_timestamp(text: str) -> Result<f64, VttError> {
+    let t = text.trim().clone()
+    let parts = t.split(":")
+    if parts.len() != 2u64 && parts.len() != 3u64 {
+        return .Err(.BadTimestamp { text: t })
+    }
+    let hours: u64 = 0
+    let minute_part: str = ""
+    let second_part: str = ""
+    if parts.len() == 3u64 {
+        let h = parts[0].trim().clone()
+        if h.len() < 2u64 || !all_digits(h) {
+            return .Err(.BadTimestamp { text: t })
+        }
+        hours = std.num.parse_u64(h) catch { std.Malformed { .. } => return .Err(.BadTimestamp { text: t }), std.Overflow { .. } => return .Err(.BadTimestamp { text: t }) }
+        minute_part = parts[1].trim().clone()
+        second_part = parts[2].trim().clone()
+    } else {
+        minute_part = parts[0].trim().clone()
+        second_part = parts[1].trim().clone()
+    }
+    if minute_part.len() != 2u64 || !all_digits(minute_part) {
+        return .Err(.BadTimestamp { text: t })
+    }
+    let minutes = std.num.parse_u64(minute_part) catch { std.Malformed { .. } => return .Err(.BadTimestamp { text: t }), std.Overflow { .. } => return .Err(.BadTimestamp { text: t }) }
+    if minutes > 59u64 {
+        return .Err(.BadTimestamp { text: t })
+    }
+    let sep_pos: u64 = second_part.find(".") catch { std.NotFound { .. } => return .Err(.BadTimestamp { text: t }) }
+    if sep_pos != 2u64 { return .Err(.BadTimestamp { text: t }) }
+    let sec_int: str = second_part[0u64..2u64].clone()
+    let frac: str = second_part[sep_pos + 1u64..second_part.len()].clone()
+    if frac.len() != 3u64 || !all_digits(frac) {
+        return .Err(.BadTimestamp { text: t })
+    }
+    if !all_digits(sec_int) {
+        return .Err(.BadTimestamp { text: t })
+    }
+    let seconds = std.num.parse_u64(sec_int) catch { std.Malformed { .. } => return .Err(.BadTimestamp { text: t }), std.Overflow { .. } => return .Err(.BadTimestamp { text: t }) }
+    if seconds > 59u64 {
+        return .Err(.BadTimestamp { text: t })
+    }
+    let millis = std.num.parse_u64(frac) catch { std.Malformed { .. } => return .Err(.BadTimestamp { text: t }), std.Overflow { .. } => return .Err(.BadTimestamp { text: t }) }
+    let total: f64 = hours.to_f64() * 3600.0f64 + minutes.to_f64() * 60.0f64 + seconds.to_f64()
+    .Ok(total + millis.to_f64() / 1000.0f64)
+}
+
+/// Format seconds as a WebVTT timestamp `hh:mm:ss.mmm`.
+pub fn format_timestamp(seconds: f64) -> str {
+    let clamped = if seconds < 0.0f64 || seconds.is_nan() { 0.0f64 } else { seconds }
+    let total_ms = (clamped * 1000.0f64 + 0.5f64).to_u64()
+    let ms = total_ms % 1000u64
+    let total_s = total_ms / 1000u64
+    let s = total_s % 60u64
+    let total_m = total_s / 60u64
+    let m = total_m % 60u64
+    let h = total_m / 60u64
+    let out: str = ""
+    pad_num(mut out, h, 2u64)
+    out.push(":")
+    pad_num(mut out, m, 2u64)
+    out.push(":")
+    pad_num(mut out, s, 2u64)
+    out.push(".")
+    pad_num(mut out, ms, 3u64)
+    out
+}
+
+fn pad_num(mut out: str, value: u64, width: u64) {
+    let digits: str = ""
+    std.text.push_u64(mut digits, value)
+    let pad = if digits.len() < width { width - digits.len() } else { 0u64 }
+    for _ in 0..pad { out.push("0") }
+    out.push(digits)
+}
+
+fn parse_percent_value(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    let cut = t.find(",") catch { std.NotFound { .. } => t.len() }
+    let head = t[0u64..cut].trim()
+    let value_text = if head.ends_with("%") { head[0u64..head.len() - 1u64].trim() } else { head }
+    if value_text.is_empty() { return .None }
+    let v = std.num.parse_f64(value_text) catch { std.Malformed { .. } => return .None }
+    .Some(v)
+}
+
+fn parse_timing_line(timing: str, payload: str, line_no: u64) -> Result<VttCue, VttError> {
+    let arrow = timing.find("-->") catch { std.NotFound { .. } => return .Err(.MissingArrow { line: line_no }) }
+    let left = timing[0u64..arrow].trim().clone()
+    let right = timing[arrow + 3u64..timing.len()].trim().clone()
+    if left.is_empty() || right.is_empty() {
+        return .Err(.MalformedCue { message: "missing timing endpoint" })
+    }
+    let tokens = split_ws(right)
+    if tokens.is_empty() {
+        return .Err(.MalformedCue { message: "missing end timestamp" })
+    }
+    let start_s = parse_timestamp(left)?
+    let end_s = parse_timestamp(tokens[0])?
+    if end_s < start_s {
+        return .Err(.MalformedCue { message: "cue ends before it starts" })
+    }
+    let settings = VttSettings {
+        line: .None,
+        position: .None,
+        size: .None,
+        align: "middle".clone(),
+        vertical: "".clone(),
+    }
+    for idx in 1..tokens.len() {
+        let token = tokens[idx].clone()
+        let colon = token.find(":") catch { std.NotFound { .. } => continue }
+        let key = token[0u64..colon].trim()
+        let value = token[colon + 1u64..token.len()].trim()
+        if key == "line" {
+            settings.line = parse_percent_value(value)
+        } else if key == "position" {
+            settings.position = parse_percent_value(value)
+        } else if key == "size" {
+            settings.size = parse_percent_value(value)
+        } else if key == "align" {
+            let cut = value.find(",") catch { std.NotFound { .. } => value.len() }
+            let a = value[0u64..cut].trim()
+            if a == "start" || a == "middle" || a == "end" || a == "left" || a == "right" {
+                settings.align = a.clone()
+            }
+        } else if key == "vertical" {
+            let cut = value.find(",") catch { std.NotFound { .. } => value.len() }
+            let v = value[0u64..cut].trim()
+            if v == "rl" || v == "lr" {
+                settings.vertical = v.clone()
+            }
+        }
+    }
+    .Ok(VttCue {
+        start_ms: start_s * 1000.0f64,
+        end_ms: end_s * 1000.0f64,
+        text: payload.clone(),
+        settings,
+    })
+}
+
+fn append_segment(mut plain: str, mut styles: Vec<VttStyle>, segment: str, start_char: u64, bold: bool, italic: bool, underline: bool, class: str) {
+    plain.push(segment)
+    if segment.is_empty() { return }
+    let end_char = start_char + count_chars(segment)
+    if !styles.is_empty() {
+        let last_idx = styles.len() - 1u64
+        let last = styles[last_idx]
+        if last.end_char == start_char && last.bold == bold && last.italic == italic && last.underline == underline && last.class == class {
+            styles[last_idx] = VttStyle {
+                start_char: last.start_char,
+                end_char,
+                bold,
+                italic,
+                underline,
+                class: last.class.clone(),
+            }
+            return
+        }
+    }
+    styles.push(VttStyle {
+        start_char,
+        end_char,
+        bold,
+        italic,
+        underline,
+        class: class.clone(),
+    })
+}
+
+fn current_style_from(stack: Vec<(str, str)>) -> (bool, bool, bool, str) {
+    let bold = false
+    let italic = false
+    let underline = false
+    let class: str = ""
+    for pair in stack {
+        if pair.0 == "b" { bold = true }
+        else if pair.0 == "i" { italic = true }
+        else if pair.0 == "u" { underline = true }
+        else if pair.0 == "c" { class = pair.1.clone() }
+    }
+    (bold, italic, underline, class)
+}
+
+/// Parse cue text into plain text, style ranges, and inline timestamp markers.
+pub fn parse_cue_text(text: str) -> (str, Vec<VttStyle>) {
+    let parsed = parse_cue_text_internal(text)
+    (parsed.0, parsed.1)
+}
+
+/// Extract styled character ranges from a raw cue payload (tags stripped in range offsets).
+pub fn extract_vtt_styles(text: str) -> Vec<VttStyle> {
+    let parsed = parse_cue_text_internal(text)
+    parsed.1
+}
+
+/// Strip all WebVTT tags and inline timestamps from a cue payload.
+pub fn strip_vtt_tags(text: str) -> str {
+    let parsed = parse_cue_text_internal(text)
+    parsed.0
+}
+
+fn parse_cue_text_internal(text: str) -> (str, Vec<VttStyle>, Vec<(u64, f64)>) {
+    let plain: str = ""
+    let styles: Vec<VttStyle> = Vec.new()
+    let markers: Vec<(u64, f64)> = Vec.new()
+    let stack: Vec<(str, str)> = Vec.new()
+    let n = text.len()
+    let i: u64 = 0
+    let char_pos: u64 = 0
+    while i < n {
+        let lt: u64 = text.find_from("<", i) catch { std.NotFound { .. } => n }
+        if lt >= n {
+            let seg = text[i..n].clone()
+            let st = current_style_from(stack)
+            append_segment(mut plain, mut styles, seg, char_pos, st.0, st.1, st.2, st.3)
+            char_pos += count_chars(seg)
+            i = n
+            continue
+        }
+        if lt > i {
+            let seg = text[i..lt].clone()
+            let st = current_style_from(stack)
+            append_segment(mut plain, mut styles, seg, char_pos, st.0, st.1, st.2, st.3)
+            char_pos += count_chars(seg)
+        }
+        let gt: u64 = text.find_from(">", lt + 1u64) catch { std.NotFound { .. } => n }
+        if gt >= n {
+            let seg = text[lt..n].clone()
+            let st = current_style_from(stack)
+            append_segment(mut plain, mut styles, seg, char_pos, st.0, st.1, st.2, st.3)
+            char_pos += count_chars(seg)
+            i = n
+            continue
+        }
+        let tag = text[lt + 1u64..gt].trim().clone()
+        i = gt + 1u64
+        if tag.is_empty() {
+            continue
+        }
+        let ts = parse_timestamp(tag)
+        if ts is .Ok(sec) {
+            markers.push((char_pos, sec * 1000.0f64))
+            continue
+        }
+        if tag.starts_with("/") {
+            let name = tag[1u64..tag.len()].trim().clone()
+            while !stack.is_empty() {
+                let popped = stack.pop() catch { std.NotFound { .. } => ("", "") }
+                if popped.0 == name { break }
+            }
+            continue
+        }
+        let tokens = split_ws(tag)
+        if tokens.is_empty() { continue }
+        let head = tokens[0].clone()
+        if head == "b" { stack.push(("b".clone(), "".clone())) }
+        else if head == "i" { stack.push(("i".clone(), "".clone())) }
+        else if head == "u" { stack.push(("u".clone(), "".clone())) }
+        else if head == "c" || head.starts_with("c.") {
+            let cls = if head.starts_with("c.") { head[2u64..head.len()].clone() } else if tokens.len() > 1u64 { tokens[1].clone() } else { "".clone() }
+            stack.push(("c".clone(), cls))
+        } else if head == "v" {
+            stack.push(("v".clone(), "".clone()))
+        } else if head == "lang" {
+            stack.push(("lang".clone(), "".clone()))
+        }
+    }
+    (plain, styles, markers)
+}
+
+/// Split a cue into words with timing derived from inline timestamps or proportional spacing.
+pub fn cue_words(cue: VttCue) -> Vec<VttWord> {
+    let parsed = parse_cue_text_internal(cue.text)
+    let plain = parsed.0
+    let markers = parsed.2
+    let raw_words: Vec<(str, u64, u64)> = Vec.new()
+    let cur: str = ""
+    let cur_start: u64 = 0
+    let cidx: u64 = 0
+    for cp in plain.chars() {
+        if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 {
+            if !cur.is_empty() {
+                raw_words.push((cur.clone(), cur_start, cidx))
+                cur = "".clone()
+            }
+            cidx += 1u64
+        } else {
+            if cur.is_empty() { cur_start = cidx }
+            cur.push_char(std.text.Char(cp))
+            cidx += 1u64
+        }
+    }
+    if !cur.is_empty() { raw_words.push((cur.clone(), cur_start, cidx)) }
+    let out: Vec<VttWord> = Vec.new()
+    if raw_words.is_empty() { return out }
+    if markers.is_empty() {
+        let weights: Vec<f64> = Vec.new()
+        let total: f64 = 0.0f64
+        for w in raw_words {
+            let weight = (w.2 - w.1).to_f64() + 1.0f64
+            weights.push(weight)
+            total += weight
+        }
+        let duration = cue.end_ms - cue.start_ms
+        let cursor: f64 = 0.0f64
+        for j in 0..raw_words.len() {
+            let weight = weights[j]
+            let start = cue.start_ms + duration * (cursor / total)
+            cursor += weight
+            let end = if j + 1u64 == raw_words.len() { cue.end_ms } else { cue.start_ms + duration * (cursor / total) }
+            out.push(VttWord { text: raw_words[j].0.clone(), start_ms: start, end_ms: end })
+        }
+        return out
+    }
+    let starts: Vec<f64> = Vec.new()
+    for w in raw_words {
+        let start = cue.start_ms
+        for marker in markers {
+            if marker.0 <= w.1 { start = marker.1 }
+        }
+        starts.push(start)
+    }
+    for j in 0..raw_words.len() {
+        let start = starts[j]
+        let end: f64 = cue.end_ms
+        for k in j + 1u64..raw_words.len() {
+            if starts[k] > start {
+                end = starts[k]
+                break
+            }
+        }
+        out.push(VttWord { text: raw_words[j].0.clone(), start_ms: start, end_ms: end })
+    }
+    out
+}
+
+/// Parse a complete WebVTT document. BOM, CRLF and LF inputs are accepted.
+pub fn parse_vtt(source: str) -> Result<Vec<VttCue>, VttError> {
+    let stripped = strip_bom(source)
+    let normalized = stripped.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = normalized.lines()
+    let cues: Vec<VttCue> = Vec.new()
+    if lines.is_empty() {
+        return .Err(.MalformedHeader { message: "empty input" })
+    }
+    let header = lines[0].clone()
+    let header_ok = header == "WEBVTT" || header.starts_with("WEBVTT ") || header.starts_with("WEBVTT\t")
+    if !header_ok {
+        return .Err(.MalformedHeader { message: "missing WEBVTT header" })
+    }
+    let i: u64 = 1u64
+    // Skip optional header metadata lines until the first blank line.
+    while i < lines.len() && !lines[i].trim().is_empty() { i += 1u64 }
+    while i < lines.len() {
+        while i < lines.len() && lines[i].trim().is_empty() { i += 1u64 }
+        if i >= lines.len() { break }
+        let head = lines[i].trim().clone()
+        let is_note = head == "NOTE" || head.starts_with("NOTE ") || head.starts_with("NOTE\t")
+        let is_style = head == "STYLE" || head.starts_with("STYLE ") || head.starts_with("STYLE\t")
+        let is_region = head == "REGION" || head.starts_with("REGION ") || head.starts_with("REGION\t")
+        if is_note || is_style || is_region {
+            while i < lines.len() && !lines[i].trim().is_empty() { i += 1u64 }
+            continue
+        }
+        let block: Vec<str> = Vec.new()
+        let block_start = i
+        while i < lines.len() && !lines[i].trim().is_empty() {
+            block.push(lines[i].clone())
+            i += 1u64
+        }
+        if block.is_empty() { continue }
+        let timing_idx: u64 = if block[0].contains("-->") { 0u64 } else { 1u64 }
+        if timing_idx >= block.len() {
+            return .Err(.MissingArrow { line: block_start + 1u64 })
+        }
+        let timing_line = block[timing_idx].trim().clone()
+        let payload: str = ""
+        for li in timing_idx + 1u64..block.len() {
+            if !payload.is_empty() { payload.push("\n") }
+            payload.push(block[li].clone())
+        }
+        let cue = parse_timing_line(timing_line, payload, block_start + timing_idx + 1u64)?
+        cues.push(cue)
+    }
+    .Ok(cues)
+}
+
+/// Return the first cue active at `seconds` (start inclusive, end exclusive).
+pub fn cue_at(cues: Vec<VttCue>, seconds: f64) -> Option<VttCue> {
+    let ms = seconds * 1000.0f64
+    for c in cues {
+        if ms >= c.start_ms && ms < c.end_ms { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Return cues that overlap the half-open interval `[start_s, end_s)`.
+pub fn cues_between(cues: Vec<VttCue>, start_s: f64, end_s: f64) -> Vec<VttCue> {
+    let out: Vec<VttCue> = Vec.new()
+    let a = start_s * 1000.0f64
+    let b = end_s * 1000.0f64
+    for c in cues {
+        if c.start_ms < b && c.end_ms > a { out.push(c.clone()) }
+    }
+    out
+}
