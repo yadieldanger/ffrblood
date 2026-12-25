@@ -140,13 +140,26 @@ priv fn font_attr_passthrough(name: str) -> bool {
 
 /// Replace a text node with one filled quadratic path shaped by the registry. Font metadata,
 /// positioning attributes and plain text are consumed here and are not copied to the path.
+priv fn text_weight(n: SvgNode) -> u16 {
+    let raw: str = n.attr_value("font-weight") ?? "400"
+    let t = raw.trim()
+    if t == "bold" || t == "bolder" { return 700u16 }
+    if t == "normal" || t == "lighter" { return 400u16 }
+    let parsed = std.num.parse_u64(t) catch { std.Malformed { .. } => return 400u16, std.Overflow { .. } => return 400u16 }
+    if parsed >= 1u64 && parsed <= 1000u64 { parsed.to_u16() } else { 400u16 }
+}
+
 fn lower_text_to_path(move n: SvgNode, fonts: FontRegistry) -> SvgNode {
     let family: str = n.attr_value("font-family") ?? "DM Sans"
     let x: f64 = attr_f64(n, "x", 0.0f64)
     let y: f64 = attr_f64(n, "y", 0.0f64)
     let size: f64 = attr_f64(n, "font-size", 16.0f64)
     let anchor: str = n.attr_value("text-anchor") ?? "start"
-    let d: str = fonts.text_path(family, n.text, x, y, size, anchor)
+    let weight: u16 = text_weight(n)
+    let style: str = n.attr_value("font-style") ?? "normal"
+    let italic: bool = style == "italic" || style == "oblique"
+    let spacing: f64 = attr_f64(n, "letter-spacing", 0.0f64)
+    let d: str = fonts.text_path_styled(family, n.text, x, y, size, anchor, weight, italic, spacing)
     if d.is_empty() { return n }
     let fill_text: str = n.attr_value("fill") ?? "rgb(255, 255, 255)"
     let fill: Color = parse_css_color(fill_text)
@@ -165,7 +178,8 @@ priv fn lower_text_node(move n: SvgNode, fonts: FontRegistry) -> SvgNode {
 }
 
 fn lower_text_document(doc: SvgDocument, fonts: FontRegistry) -> SvgDocument {
-    let out = SvgDocument { width: doc.width, height: doc.height, background: doc.background, children: Vec.new() }
+    let out = SvgDocument { width: doc.width, height: doc.height, background: doc.background, defs: Vec.new(), children: Vec.new() }
+    for d in doc.defs { out.defs.push(d.clone()) }
     for c in doc.children { out.children.push(lower_text_node(c.clone(), fonts)) }
     out
 }

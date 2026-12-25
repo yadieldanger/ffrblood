@@ -1,7 +1,8 @@
 /// Minimal pure-Blood TrueType parser and outline adapter.
 /// Supports sfnt TrueType fonts with `cmap` format 4, `hmtx` advances, short/long `loca`,
-/// simple `glyf` contours and XY-offset composite glyphs. Outlines are emitted as quadratic
-/// SVG paths; hinting instructions, kerning/GPOS and CFF outlines are intentionally not used.
+/// simple/composite `glyf` contours, GPOS `kern` PairPos (formats 1 and 2) and GSUB `liga`
+/// LigatureSubst (format 1). Outlines are emitted as quadratic SVG paths. Hinting, CFF/CFF2,
+/// OpenType Variations and contextual substitution classes remain outside this parser.
 namespace ffrblood
 
 @derive(Eq, Show)
@@ -32,6 +33,10 @@ pub struct FontFace {
     ascender: i64
     descender: i64
     line_gap: i64
+    weight: u16
+    italic: bool
+    gpos_off: u64
+    gsub_off: u64
 }
 
 priv fn font_u16(data: [u8], at: u64) -> u16 {
@@ -79,6 +84,9 @@ pub fn FontFace.from_bytes(alias: str, move data: Vec<u8>) -> Result<FontFace, F
     let cmap: u64 = 0u64
     let loca: u64 = 0u64
     let glyf: u64 = 0u64
+    let os2: u64 = 0u64
+    let gpos: u64 = 0u64
+    let gsub: u64 = 0u64
     let i: u64 = 0u64
     while i < table_count {
         let rec: u64 = 12u64 + i * 16u64
@@ -91,6 +99,9 @@ pub fn FontFace.from_bytes(alias: str, move data: Vec<u8>) -> Result<FontFace, F
         else if font_bytes_eq(data.view_of(), rec, "cmap") { cmap = off }
         else if font_bytes_eq(data.view_of(), rec, "loca") { loca = off }
         else if font_bytes_eq(data.view_of(), rec, "glyf") { glyf = off }
+        else if font_bytes_eq(data.view_of(), rec, "OS/2") { os2 = off }
+        else if font_bytes_eq(data.view_of(), rec, "GPOS") { gpos = off }
+        else if font_bytes_eq(data.view_of(), rec, "GSUB") { gsub = off }
         i += 1u64
     }
     if head == 0u64 || hhea == 0u64 || hmtx == 0u64 || maxp == 0u64 || cmap == 0u64 || loca == 0u64 || glyf == 0u64 {
@@ -130,10 +141,15 @@ pub fn FontFace.from_bytes(alias: str, move data: Vec<u8>) -> Result<FontFace, F
         j += 1u64
     }
     if cmap_sub == 0u64 { return .Err(FontError.InvalidFont { reason: "no Unicode cmap format 4 subtable" }) }
+    let weight: u16 = if os2 != 0u64 && os2 + 6u64 <= data_len { font_u16(data.view_of(), os2 + 4u64) } else { 400u16 }
+    let mut_fs: u64 = 0u64
+    if os2 != 0u64 && os2 + 64u64 <= data_len { mut_fs = font_u16(data.view_of(), os2 + 62u64).to_u64() }
+    let italic: bool = (mut_fs & 1u64) != 0u64
     .Ok(FontFace {
         alias: alias.clone(), data,
         glyf_off: glyf, loca_off: loca, hmtx_off: hmtx, cmap_off: cmap_sub, cmap_format: 4u64,
         units_per_em, index_to_loc_format, num_glyphs, num_hmetrics, ascender, descender, line_gap,
+        weight, italic, gpos_off: gpos, gsub_off: gsub,
     })
 }
 
@@ -143,6 +159,10 @@ pub fn FontFace.alias(face: FontFace) -> str { face.alias.clone() }
 pub fn FontFace.ascent(face: FontFace) -> f64 { face.ascender.to_f64() / face.units_per_em.to_f64() }
 pub fn FontFace.descent(face: FontFace) -> f64 { face.descender.to_f64() / face.units_per_em.to_f64() }
 pub fn FontFace.line_gap(face: FontFace) -> f64 { face.line_gap.to_f64() / face.units_per_em.to_f64() }
+pub fn FontFace.weight(face: FontFace) -> u16 { face.weight }
+pub fn FontFace.is_italic(face: FontFace) -> bool { face.italic }
+pub fn FontFace.has_kerning(face: FontFace) -> bool { face.gpos_off != 0u64 }
+pub fn FontFace.has_ligatures(face: FontFace) -> bool { face.gsub_off != 0u64 }
 
 /// Map a Unicode scalar to a glyph id through cmap format 4. Missing or non-BMP -> glyph 0.
 pub fn FontFace.glyph_index(face: FontFace, codepoint: u32) -> u64 {
@@ -420,47 +440,393 @@ pub fn FontFace.advance_px(face: FontFace, glyph: u64, font_size: f64) -> f64 {
     face.advance_units(glyph).to_f64() * font_size / face.units_per_em.to_f64()
 }
 
-/// Measure a string using horizontal advances only (no kerning/GPOS).
-pub fn FontFace.measure(face: FontFace, text: str, font_size: f64) -> f64 {
-    let total: f64 = 0.0f64
-    for ch in text.chars() {
-        let gid: u64 = face.glyph_index(ch)
-        total += face.advance_px(gid, font_size)
+priv fn font_popcount16(bits: u64) -> u64 {
+    let n: u64 = 0u64
+    let x: u64 = bits
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if (x & 1u64) != 0u64 { n += 1u64 }
+        x >>= 1u64
+        i += 1u64
+    }
+    n
+}
+
+/// Map a glyph to its coverage index. Supports Coverage formats 1 (glyph array) and 2 (ranges).
+priv fn font_coverage_index(data: [u8], table_base: u64, cover_rel: u64, gid: u64) -> Option<u64> {
+    let cov: u64 = table_base + cover_rel
+    if cov + 4u64 > data.len() { return .None }
+    let format: u64 = font_u16(data, cov).to_u64()
+    if format == 1u64 {
+        let count: u64 = font_u16(data, cov + 2u64).to_u64()
+        let i: u64 = 0u64
+        while i < count {
+            if font_u16(data, cov + 4u64 + i * 2u64).to_u64() == gid { return .Some(i) }
+            i += 1u64
+        }
+    } else if format == 2u64 {
+        let ranges: u64 = font_u16(data, cov + 2u64).to_u64()
+        let i: u64 = 0u64
+        while i < ranges {
+            let rec: u64 = cov + 4u64 + i * 6u64
+            if rec + 6u64 > data.len() { return .None }
+            let start: u64 = font_u16(data, rec).to_u64()
+            let finish: u64 = font_u16(data, rec + 2u64).to_u64()
+            if gid >= start && gid <= finish {
+                let first_index: u64 = font_u16(data, rec + 4u64).to_u64()
+                return .Some(first_index + (gid - start))
+            }
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn font_class_def(data: [u8], base: u64, gid: u64) -> u64 {
+    if base + 4u64 > data.len() { return 0u64 }
+    let format: u64 = font_u16(data, base).to_u64()
+    if format == 1u64 {
+        let start: u64 = font_u16(data, base + 2u64).to_u64()
+        let count: u64 = font_u16(data, base + 4u64).to_u64()
+        if gid >= start && gid < start + count {
+            return font_u16(data, base + 6u64 + (gid - start) * 2u64).to_u64()
+        }
+    } else if format == 2u64 {
+        let ranges: u64 = font_u16(data, base + 2u64).to_u64()
+        let i: u64 = 0u64
+        while i < ranges {
+            let rec: u64 = base + 4u64 + i * 6u64
+            if rec + 6u64 > data.len() { return 0u64 }
+            let start: u64 = font_u16(data, rec).to_u64()
+            let finish: u64 = font_u16(data, rec + 2u64).to_u64()
+            if gid >= start && gid <= finish { return font_u16(data, rec + 4u64).to_u64() }
+            i += 1u64
+        }
+    }
+    0u64
+}
+
+priv fn font_value_x_advance(data: [u8], at: u64, format: u64) -> i64 {
+    if (format & 4u64) == 0u64 { return 0i64 }
+    let skip: u64 = font_popcount16(format & 3u64)
+    font_i16(data, at + skip * 2u64)
+}
+
+/// One PairPos subtable. Returns (matched, xAdvance delta for both glyphs).
+priv fn font_pair_pos(data: [u8], sub: u64, left: u64, right: u64) -> (bool, i64) {
+    if sub + 10u64 > data.len() { return (false, 0i64) }
+    let format: u64 = font_u16(data, sub).to_u64()
+    let cover_rel: u64 = font_u16(data, sub + 2u64).to_u64()
+    let vf1: u64 = font_u16(data, sub + 4u64).to_u64()
+    let vf2: u64 = font_u16(data, sub + 6u64).to_u64()
+    let size1: u64 = font_popcount16(vf1) * 2u64
+    let size2: u64 = font_popcount16(vf2) * 2u64
+    let cover_index: u64 = match font_coverage_index(data, sub, cover_rel, left) { .Some(i) => i, .None => return (false, 0i64) }
+    if format == 1u64 {
+        if sub + 12u64 > data.len() { return (false, 0i64) }
+        let pair_set_count: u64 = font_u16(data, sub + 8u64).to_u64()
+        if cover_index >= pair_set_count { return (false, 0i64) }
+        let set_rel: u64 = font_u16(data, sub + 10u64 + cover_index * 2u64).to_u64()
+        let set_base: u64 = sub + set_rel
+        if set_base + 2u64 > data.len() { return (false, 0i64) }
+        let pairs: u64 = font_u16(data, set_base).to_u64()
+        let stride: u64 = 2u64 + size1 + size2
+        let j: u64 = 0u64
+        while j < pairs {
+            let rec: u64 = set_base + 2u64 + j * stride
+            if rec + stride > data.len() { break }
+            if font_u16(data, rec).to_u64() == right {
+                let advance1: i64 = font_value_x_advance(data, rec + 2u64, vf1)
+                let advance2: i64 = if size2 > 0u64 { font_value_x_advance(data, rec + 2u64 + size1, vf2) } else { 0i64 }
+                return (true, advance1 + advance2)
+            }
+            j += 1u64
+        }
+    } else if format == 2u64 {
+        if sub + 16u64 > data.len() { return (false, 0i64) }
+        let class1_base: u64 = sub + font_u16(data, sub + 8u64).to_u64()
+        let class2_base: u64 = sub + font_u16(data, sub + 10u64).to_u64()
+        let class1_count: u64 = font_u16(data, sub + 12u64).to_u64()
+        let class2_count: u64 = font_u16(data, sub + 14u64).to_u64()
+        let c1: u64 = font_class_def(data, class1_base, left)
+        let c2: u64 = font_class_def(data, class2_base, right)
+        if c1 >= class1_count || c2 >= class2_count { return (true, 0i64) }
+        let stride: u64 = size1 + size2
+        let rec: u64 = sub + 16u64 + (c1 * class2_count + c2) * stride
+        if rec + stride > data.len() { return (true, 0i64) }
+        let advance1: i64 = font_value_x_advance(data, rec, vf1)
+        let advance2: i64 = if size2 > 0u64 { font_value_x_advance(data, rec + size1, vf2) } else { 0i64 }
+        return (true, advance1 + advance2)
+    }
+    (false, 0i64)
+}
+
+/// Apply one GPOS lookup of type 2. Subtables are tried in order; first pair match wins.
+priv fn font_gpos_lookup_pair(data: [u8], lookup_list: u64, lookup_index: u64, left: u64, right: u64) -> (bool, i64) {
+    if lookup_list + 2u64 > data.len() { return (false, 0i64) }
+    let lookup_count: u64 = font_u16(data, lookup_list).to_u64()
+    if lookup_index >= lookup_count { return (false, 0i64) }
+    let lookup_rel: u64 = font_u16(data, lookup_list + 2u64 + lookup_index * 2u64).to_u64()
+    let lookup: u64 = lookup_list + lookup_rel
+    if lookup + 6u64 > data.len() { return (false, 0i64) }
+    let lookup_type: u64 = font_u16(data, lookup).to_u64()
+    if lookup_type != 2u64 && lookup_type != 9u64 { return (false, 0i64) }
+    let sub_count: u64 = font_u16(data, lookup + 4u64).to_u64()
+    let j: u64 = 0u64
+    while j < sub_count {
+        let sub_pos: u64 = lookup + 6u64 + j * 2u64
+        if sub_pos + 2u64 > data.len() { break }
+        let mut_sub: u64 = lookup + font_u16(data, sub_pos).to_u64()
+        if lookup_type == 9u64 {
+            if mut_sub + 8u64 > data.len() { j += 1u64; continue }
+            let extension_type: u64 = font_u16(data, mut_sub + 2u64).to_u64()
+            if extension_type != 2u64 { j += 1u64; continue }
+            mut_sub = mut_sub + font_u32(data, mut_sub + 4u64)
+        }
+        let (matched, advance) = font_pair_pos(data, mut_sub, left, right)
+        if matched { return (true, advance) }
+        j += 1u64
+    }
+    (false, 0i64)
+}
+
+/// Total horizontal kerning in font design units from the GPOS `kern` feature.
+/// Supports PairPos formats 1/2 and Extension lookup type 9. Other positioning rows
+/// (marks, cursive, contextual) and GPOS device/variation deltas are not applied.
+pub fn FontFace.kerning_units(face: FontFace, left: u64, right: u64) -> i64 {
+    if face.gpos_off == 0u64 { return 0i64 }
+    let data = face.data.view_of()
+    let base: u64 = face.gpos_off
+    if base + 10u64 > data.len() { return 0i64 }
+    let feature_list: u64 = base + font_u16(data, base + 6u64).to_u64()
+    let lookup_list: u64 = base + font_u16(data, base + 8u64).to_u64()
+    if feature_list + 2u64 > data.len() { return 0i64 }
+    let feature_count: u64 = font_u16(data, feature_list).to_u64()
+    let total: i64 = 0i64
+    let fi: u64 = 0u64
+    while fi < feature_count {
+        let rec: u64 = feature_list + 2u64 + fi * 6u64
+        if rec + 6u64 > data.len() { break }
+        if font_bytes_eq(data, rec, "kern") {
+            let feat: u64 = feature_list + font_u16(data, rec + 4u64).to_u64()
+            if feat + 4u64 <= data.len() {
+                let lookup_count: u64 = font_u16(data, feat + 2u64).to_u64()
+                let li: u64 = 0u64
+                while li < lookup_count {
+                    let at: u64 = feat + 4u64 + li * 2u64
+                    if at + 2u64 > data.len() { break }
+                    let lookup_index: u64 = font_u16(data, at).to_u64()
+                    let (matched, advance) = font_gpos_lookup_pair(data, lookup_list, lookup_index, left, right)
+                    if matched { total += advance }
+                    li += 1u64
+                }
+            }
+        }
+        fi += 1u64
     }
     total
 }
 
-/// Shape a single horizontal line from advances into one combined outline path.
+priv fn font_gsub_lookup_ligatures(data: [u8], lookup_list: u64, lookup_index: u64, input: Vec<FontGlyph>) -> Vec<FontGlyph> {
+    if lookup_list + 2u64 > data.len() { return input.clone() }
+    let lookup_count: u64 = font_u16(data, lookup_list).to_u64()
+    if lookup_index >= lookup_count { return input.clone() }
+    let lookup: u64 = lookup_list + font_u16(data, lookup_list + 2u64 + lookup_index * 2u64).to_u64()
+    if lookup + 6u64 > data.len() { return input.clone() }
+    let lookup_type: u64 = font_u16(data, lookup).to_u64()
+    if lookup_type != 4u64 && lookup_type != 7u64 { return input.clone() }
+    let sub_count: u64 = font_u16(data, lookup + 4u64).to_u64()
+    let out: Vec<FontGlyph> = Vec.with_capacity(input.len())
+    let i: u64 = 0u64
+    while i < input.len() {
+        let first = input[i]
+        let mut_consumed: u64 = 0u64
+        let mut_lig: u64 = 0u64
+        let mut_found: bool = false
+        let sj: u64 = 0u64
+        while sj < sub_count && !mut_found {
+            let sub_pos: u64 = lookup + 6u64 + sj * 2u64
+            if sub_pos + 2u64 > data.len() { break }
+            let mut_sub: u64 = lookup + font_u16(data, sub_pos).to_u64()
+            if lookup_type == 7u64 {
+                if mut_sub + 8u64 > data.len() { sj += 1u64; continue }
+                let extension_type: u64 = font_u16(data, mut_sub + 2u64).to_u64()
+                if extension_type != 4u64 { sj += 1u64; continue }
+                mut_sub = mut_sub + font_u32(data, mut_sub + 4u64)
+            }
+            if mut_sub + 6u64 > data.len() || font_u16(data, mut_sub).to_u64() != 1u64 { sj += 1u64; continue }
+            let cover_rel: u64 = font_u16(data, mut_sub + 2u64).to_u64()
+            let index: u64 = match font_coverage_index(data, mut_sub, cover_rel, first.gid) { .Some(v) => v, .None => { sj += 1u64; continue } }
+            let set_count: u64 = font_u16(data, mut_sub + 4u64).to_u64()
+            if index >= set_count { sj += 1u64; continue }
+            let set_base: u64 = mut_sub + font_u16(data, mut_sub + 6u64 + index * 2u64).to_u64()
+            if set_base + 2u64 > data.len() { sj += 1u64; continue }
+            let count: u64 = font_u16(data, set_base).to_u64()
+            let k: u64 = 0u64
+            while k < count {
+                let lig_at: u64 = set_base + 2u64 + k * 2u64
+                if lig_at + 2u64 > data.len() { break }
+                let lig_base: u64 = set_base + font_u16(data, lig_at).to_u64()
+                if lig_base + 4u64 <= data.len() {
+                    let components: u64 = font_u16(data, lig_base + 2u64).to_u64()
+                    if components >= 2u64 && i + components <= input.len() {
+                        let mut_ok: bool = true
+                        let ci: u64 = 1u64
+                        while ci < components {
+                            if font_u16(data, lig_base + 2u64 + ci * 2u64).to_u64() != input[i + ci].gid {
+                                mut_ok = false
+                                break
+                            }
+                            ci += 1u64
+                        }
+                        if mut_ok && (!mut_found || components > mut_consumed) {
+                            mut_found = true
+                            mut_consumed = components
+                            mut_lig = font_u16(data, lig_base).to_u64()
+                        }
+                    }
+                }
+                k += 1u64
+            }
+            sj += 1u64
+        }
+        if mut_found {
+            out.push(FontGlyph { gid: mut_lig, cluster: first.cluster })
+            i += mut_consumed
+        } else {
+            out.push(first)
+            i += 1u64
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct FontGlyph { gid: u64, cluster: u64 }
+
+/// Apply GSUB `liga` LigatureSubst lookups (type 4, or type 7 extension wrapping type 4).
+/// Contextual `calt`, marks, fractions and other GSUB lookup types are not executed.
+pub fn FontFace.substitute_ligatures(face: FontFace, gids: Vec<u64>) -> Vec<u64> {
+    let initial: Vec<FontGlyph> = Vec.with_capacity(gids.len())
+    for g in gids { initial.push(FontGlyph { gid: g, cluster: 0u64 }) }
+    let shaped = face.substitute_ligatures_clustered(initial)
+    let out: Vec<u64> = Vec.with_capacity(shaped.len())
+    for g in shaped { out.push(g.gid) }
+    out
+}
+
+priv fn FontFace.substitute_ligatures_clustered(face: FontFace, move input: Vec<FontGlyph>) -> Vec<FontGlyph> {
+    if face.gsub_off == 0u64 { return input }
+    let data = face.data.view_of()
+    let base: u64 = face.gsub_off
+    if base + 10u64 > data.len() { return input }
+    let feature_list: u64 = base + font_u16(data, base + 6u64).to_u64()
+    let lookup_list: u64 = base + font_u16(data, base + 8u64).to_u64()
+    if feature_list + 2u64 > data.len() { return input }
+    let feature_count: u64 = font_u16(data, feature_list).to_u64()
+    let mut_seq = input
+    let fi: u64 = 0u64
+    while fi < feature_count {
+        let rec: u64 = feature_list + 2u64 + fi * 6u64
+        if rec + 6u64 > data.len() { break }
+        if font_bytes_eq(data, rec, "liga") {
+            let feat: u64 = feature_list + font_u16(data, rec + 4u64).to_u64()
+            if feat + 4u64 <= data.len() {
+                let lookup_count: u64 = font_u16(data, feat + 2u64).to_u64()
+                let li: u64 = 0u64
+                while li < lookup_count {
+                    let at: u64 = feat + 4u64 + li * 2u64
+                    if at + 2u64 > data.len() { break }
+                    let lookup_index: u64 = font_u16(data, at).to_u64()
+                    mut_seq = font_gsub_lookup_ligatures(data, lookup_list, lookup_index, mut_seq)
+                    li += 1u64
+                }
+            }
+        }
+        fi += 1u64
+    }
+    mut_seq
+}
+
+fn face_glyph_ids(face: FontFace, text: str) -> Vec<u64> {
+    let gids: Vec<u64> = Vec.with_capacity(text.len())
+    for ch in text.chars() { gids.push(face.glyph_index(ch)) }
+    gids
+}
+
+/// Measure shaped text in pixels: GSUB `liga` + GPOS `kern` PairPos + hmtx advances.
+pub fn FontFace.measure(face: FontFace, text: str, font_size: f64) -> f64 {
+    if font_size <= 0.0f64 { return 0.0f64 }
+    let shaped = face.substitute_ligatures(face_glyph_ids(face, text))
+    let scale: f64 = font_size / face.units_per_em.to_f64()
+    let units: i64 = 0i64
+    let i: u64 = 0u64
+    while i < shaped.len() {
+        let gid: u64 = shaped[i]
+        units += face.advance_units(gid).to_i64()
+        if i + 1u64 < shaped.len() {
+            units += face.kerning_units(gid, shaped[i + 1u64])
+        }
+        i += 1u64
+    }
+    units.to_f64() * scale
+}
+
+/// Shape one horizontal line through GSUB ligatures and GPOS pair kerning into one path.
 /// x/y follow SVG text: y is the baseline; anchor is start, middle or end.
 pub fn FontFace.text_path(face: FontFace, text: str, x: f64, y: f64, font_size: f64, anchor: str) -> str {
     if font_size <= 0.0f64 { return "" }
-    let size_px: f64 = font_size
-    let scale: f64 = size_px / face.units_per_em.to_f64()
-    let width: f64 = face.measure(text, size_px)
-    let pen: f64 = x
-    if anchor == "middle" { pen -= width / 2.0f64 }
-    else if anchor == "end" { pen -= width }
+    let scale: f64 = font_size / face.units_per_em.to_f64()
+    let shaped = face.substitute_ligatures(face_glyph_ids(face, text))
+    let width: f64 = face.measure(text, font_size)
+    let mut_pen: f64 = x
+    if anchor == "middle" { mut_pen -= width / 2.0f64 }
+    else if anchor == "end" { mut_pen -= width }
     let out: str = ""
-    for ch in text.chars() {
-        let gid: u64 = face.glyph_index(ch)
-        let piece: str = face.glyph_path(gid, pen, y, scale)
+    let i: u64 = 0u64
+    while i < shaped.len() {
+        let gid: u64 = shaped[i]
+        let piece: str = face.glyph_path(gid, mut_pen, y, scale)
         out.push(piece)
-        pen += face.advance_px(gid, size_px)
+        mut_pen += face.advance_px(gid, font_size)
+        if i + 1u64 < shaped.len() {
+            mut_pen += face.kerning_units(gid, shaped[i + 1u64]).to_f64() * scale
+        }
+        i += 1u64
     }
     out
 }
 
 /// Collection of parsed TrueType faces keyed by CSS-style family aliases.
+/// Multiple faces may share one alias (for example Regular/Medium/Bold).
 pub struct FontRegistry {
     aliases: Vec<str>,
     faces: Vec<FontFace>
 }
 
+@derive(Copy)
+pub struct ShapedGlyph {
+    pub face_index: u64
+    pub glyph: u64
+    pub x: f64
+    pub advance: f64
+    pub cluster: u64
+}
+
+pub struct ShapedText {
+    pub glyphs: Vec<ShapedGlyph>
+    pub width: f64
+}
+
+@derive(Copy)
+priv struct RunGlyph { face_index: u64, gid: u64, cluster: u64 }
+
 pub fn FontRegistry.new() -> FontRegistry {
     FontRegistry { aliases: Vec.new(), faces: Vec.new() }
 }
 
-/// Parse and register one font binary. `alias` is the name used in SVG `font-family`.
+/// Parse and register one font binary. `alias` is the family used in SVG `font-family`.
+/// Faces sharing an alias are differentiated by their OS/2 weight and italic selection bit.
 pub fn FontRegistry.add(move registry: FontRegistry, move alias: str, move bytes: Vec<u8>) -> Result<FontRegistry, FontError> {
     let face = FontFace.from_bytes(alias, move bytes)?
     registry.aliases.push(alias)
@@ -472,6 +838,14 @@ pub fn FontRegistry.len(registry: FontRegistry) -> u64 { registry.faces.len() }
 
 pub fn FontRegistry.alias_at(registry: FontRegistry, index: u64) -> str {
     if index < registry.aliases.len() { registry.aliases[index].clone() } else { "" }
+}
+
+pub fn FontRegistry.face_weight(registry: FontRegistry, index: u64) -> u16 {
+    if index < registry.faces.len() { registry.faces[index].weight } else { 0u16 }
+}
+
+pub fn FontRegistry.face_italic(registry: FontRegistry, index: u64) -> bool {
+    if index < registry.faces.len() { registry.faces[index].italic } else { false }
 }
 
 priv fn font_ascii_equal(a: [u8], b: [u8]) -> bool {
@@ -497,7 +871,7 @@ priv fn font_ascii_contains(hay: [u8], needle: str) -> bool {
     false
 }
 
-/// Exact family match, case-insensitive on ASCII. Returns its registry index.
+/// Exact family match, case-insensitive on ASCII. Returns the first face with that alias.
 pub fn FontRegistry.find(registry: FontRegistry, family: str) -> Option<u64> {
     let title: str = family.trim()
     let want = std.bytes.of_str(title)
@@ -510,35 +884,160 @@ pub fn FontRegistry.find(registry: FontRegistry, family: str) -> Option<u64> {
     .None
 }
 
-/// Resolve a CSS `font-family` value: exact alias, then a monospaced face for `monospace`,
-/// then the first registered face. Empty registries return None and keep text unpainted.
-pub fn FontRegistry.resolve(registry: FontRegistry, family: str) -> Option<u64> {
-    if registry.find(family) is .Some(i) { return .Some(i) }
-    let f = family.trim()
-    if f.is_empty() { if registry.faces.len() > 0u64 { return .Some(0u64) } else { return .None } }
-    let lower = std.bytes.of_str(f)
-    let wants_mono: bool = font_ascii_contains(lower.view_of(), "mono") || font_ascii_contains(lower.view_of(), "courier") || font_ascii_contains(lower.view_of(), "consolas")
-    if wants_mono {
-        for i in 0..registry.faces.len() {
-            let name_bytes = std.bytes.of_str(registry.aliases[i])
-            if font_ascii_contains(name_bytes.view_of(), "mono") { return .Some(i) }
+priv fn weight_distance(a: u16, b: u16) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+/// Select the closest face for CSS-style family, weight and italic. Family exact matches win;
+/// generic monospace stacks prefer monospaced aliases; otherwise all registered faces are
+/// candidates. Style mismatch dominates weight distance so upright weights stay grouped.
+pub fn FontRegistry.resolve_styled(registry: FontRegistry, family: str, want_weight: u16, want_italic: bool) -> Option<u64> {
+    if registry.faces.len() == 0u64 { return .None }
+    let title: str = family.trim()
+    let want = std.bytes.of_str(title)
+    let exact: bool = false
+    for alias in registry.aliases {
+        if font_ascii_equal(std.bytes.of_str(alias).view_of(), want.view_of()) { exact = true; break }
+    }
+    let wants_mono: bool = font_ascii_contains(want.view_of(), "mono") || font_ascii_contains(want.view_of(), "courier") || font_ascii_contains(want.view_of(), "consolas")
+    let mut_found: bool = false
+    let mut_best: u64 = 0u64
+    let mut_best_score: u64 = 0u64
+    let mut_best_weight: u16 = 0u16
+    for i in 0..registry.faces.len() {
+        let eligible: bool = if exact {
+            font_ascii_equal(std.bytes.of_str(registry.aliases[i]).view_of(), want.view_of())
+        } else if wants_mono {
+            font_ascii_contains(std.bytes.of_str(registry.aliases[i]).view_of(), "mono")
+        } else {
+            true
+        }
+        if eligible {
+            let w: u16 = registry.faces[i].weight
+            let style_mismatch: u64 = if registry.faces[i].italic == want_italic { 0u64 } else { 1u64 }
+            let score: u64 = style_mismatch * 100000u64 + weight_distance(w, want_weight)
+            let mut_better: bool = !mut_found || score < mut_best_score
+            if mut_found && score == mut_best_score {
+                if want_weight >= 600u16 { mut_better = w > mut_best_weight }
+                else { mut_better = w < mut_best_weight }
+            }
+            if mut_better {
+                mut_found = true
+                mut_best = i
+                mut_best_score = score
+                mut_best_weight = w
+            }
         }
     }
-    if registry.faces.len() > 0u64 { .Some(0u64) } else { .None }
+    if mut_found { .Some(mut_best) } else { .Some(0u64) }
 }
 
-/// Shape text through the registered face selected for `family`.
+/// Resolve CSS `font-family` to the default Regular upright style.
+pub fn FontRegistry.resolve(registry: FontRegistry, family: str) -> Option<u64> {
+    registry.resolve_styled(family, 400u16, false)
+}
+
+priv fn registry_face_glyph(registry: FontRegistry, face_index: u64, cp: u32) -> u64 {
+    if face_index < registry.faces.len() { registry.faces[face_index].glyph_index(cp) } else { 0u64 }
+}
+
+/// Shape one horizontal line with weight/style selection, per-glyph fallback, GSUB `liga`
+/// substitutions and GPOS `kern` PairPos. `letter_spacing` is added between output glyphs.
+pub fn FontRegistry.shape(registry: FontRegistry, family: str, text: str, font_size: f64, want_weight: u16, want_italic: bool, letter_spacing: f64) -> ShapedText {
+    let empty: ShapedText = ShapedText { glyphs: Vec.new(), width: 0.0f64 }
+    if font_size <= 0.0f64 || text.len() == 0u64 { return empty }
+    let primary: u64 = match registry.resolve_styled(family, want_weight, want_italic) { .Some(v) => v, .None => return empty }
+    // Resolve every code point to a glyph, falling back per glyph when the primary face lacks it.
+    let raw: Vec<RunGlyph> = Vec.with_capacity(text.len())
+    let cluster: u64 = 0u64
+    for cp in text.chars() {
+        let gid: u64 = registry_face_glyph(registry, primary, cp)
+        let mut_face: u64 = primary
+        let mut_gid: u64 = gid
+        if gid == 0u64 {
+            for j in 0..registry.faces.len() {
+                if j != primary {
+                    let alt: u64 = registry.faces[j].glyph_index(cp)
+                    if alt != 0u64 {
+                        mut_face = j
+                        mut_gid = alt
+                        break
+                    }
+                }
+            }
+        }
+        raw.push(RunGlyph { face_index: mut_face, gid: mut_gid, cluster })
+        cluster += 1u64
+    }
+    // Ligature lookups never cross a fallback-face boundary.
+    let substituted: Vec<RunGlyph> = Vec.with_capacity(raw.len())
+    let at: u64 = 0u64
+    while at < raw.len() {
+        let face_index: u64 = raw[at].face_index
+        let group: Vec<FontGlyph> = Vec.new()
+        let stop: u64 = at
+        while stop < raw.len() && raw[stop].face_index == face_index {
+            group.push(FontGlyph { gid: raw[stop].gid, cluster: raw[stop].cluster })
+            stop += 1u64
+        }
+        let shaped = registry.faces[face_index].substitute_ligatures_clustered(group)
+        for sg in shaped {
+            substituted.push(RunGlyph { face_index, gid: sg.gid, cluster: sg.cluster })
+        }
+        at = stop
+    }
+    // Position with pair kerning in font units, converted using each glyph's own face UPM.
+    let positioned: Vec<ShapedGlyph> = Vec.with_capacity(substituted.len())
+    let pen: f64 = 0.0f64
+    for i in 0..substituted.len() {
+        let item = substituted[i]
+        let face = registry.faces[item.face_index]
+        let advance: f64 = face.advance_px(item.gid, font_size)
+        positioned.push(ShapedGlyph { face_index: item.face_index, glyph: item.gid, x: pen, advance, cluster: item.cluster })
+        pen += advance
+        if i + 1u64 < substituted.len() {
+            let next = substituted[i + 1u64]
+            if next.face_index == item.face_index {
+                let kern: i64 = face.kerning_units(item.gid, next.gid)
+                pen += kern.to_f64() * font_size / face.units_per_em.to_f64()
+            }
+            pen += letter_spacing
+        }
+    }
+    ShapedText { glyphs: positioned, width: pen }
+}
+
+/// Measure shaped text in pixels using the same path as `shape` (ligatures, kerning and spacing).
+pub fn FontRegistry.measure_styled(registry: FontRegistry, family: str, text: str, font_size: f64, want_weight: u16, want_italic: bool, letter_spacing: f64) -> f64 {
+    registry.shape(family, text, font_size, want_weight, want_italic, letter_spacing).width
+}
+
+/// Render a previously shaped line as one absolute quadratic path, applying anchor alignment.
+pub fn FontRegistry.shaped_path(registry: FontRegistry, shaped: ShapedText, x: f64, y: f64, font_size: f64, anchor: str) -> str {
+    if font_size <= 0.0f64 || shaped.glyphs.len() == 0u64 { return "" }
+    let offset: f64 = if anchor == "middle" { x - shaped.width / 2.0f64 } else if anchor == "end" { x - shaped.width } else { x }
+    let out: str = ""
+    for sg in shaped.glyphs {
+        let face = registry.faces[sg.face_index]
+        let scale: f64 = font_size / face.units_per_em.to_f64()
+        out.push(face.glyph_path(sg.glyph, offset + sg.x, y, scale))
+    }
+    out
+}
+
+/// Shape and lower one line with explicit weight, italic request and letter spacing (px).
+pub fn FontRegistry.text_path_styled(registry: FontRegistry, family: str, text: str, x: f64, y: f64, font_size: f64, anchor: str, want_weight: u16, want_italic: bool, letter_spacing: f64) -> str {
+    let shaped = registry.shape(family, text, font_size, want_weight, want_italic, letter_spacing)
+    registry.shaped_path(shaped, x, y, font_size, anchor)
+}
+
+/// Shape and lower text with the default Regular upright face.
 pub fn FontRegistry.text_path(registry: FontRegistry, family: str, text: str, x: f64, y: f64, font_size: f64, anchor: str) -> str {
-    match registry.resolve(family) {
-        .Some(index) => registry.faces[index].text_path(text, x, y, font_size, anchor),
-        .None => "",
-    }
+    registry.text_path_styled(family, text, x, y, font_size, anchor, 400u16, false, 0.0f64)
 }
 
-/// Advance width in pixels through the registered face selected for `family`.
+/// Advance width in pixels through the styled shaper with default Regular upright style.
 pub fn FontRegistry.measure(registry: FontRegistry, family: str, text: str, font_size: f64) -> f64 {
-    match registry.resolve(family) {
-        .Some(index) => registry.faces[index].measure(text, font_size),
-        .None => 0.0f64,
-    }
+    registry.measure_styled(family, text, font_size, 400u16, false, 0.0f64)
 }
+

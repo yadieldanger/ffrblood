@@ -1,0 +1,103 @@
+/// Differential-free behavior checks for native radial gradients in the local svg fork.
+namespace ffrblood
+
+fn radial_rgb(s: svg.Surface, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * s.width + x) * 4u64
+    (s.pixels[i], s.pixels[i + 1u64], s.pixels[i + 2u64])
+}
+
+fn radial_red_doc(spread: str) -> SvgDocument {
+    let stops: Vec<RadialStop> = Vec.new()
+    stops.push(RadialStop.new(0.0f64, Color.rgba(255u8, 0u8, 0u8, 255u8)))
+    stops.push(RadialStop.new(0.45f64, Color.rgba(255u8, 0u8, 0u8, 160u8)))
+    stops.push(RadialStop.new(1.0f64, Color.rgba(255u8, 0u8, 0u8, 0u8)))
+    let g = RadialGradient.new(0.5f64, 0.5f64, 0.5f64, move stops).with_spread(spread)
+    SvgDocument.new(100u64, 100u64).background(Color.white())
+        .radial_gradient("fade", g)
+        .add(SvgNode.circle(50.0f64, 50.0f64, 40.0f64, Color.transparent()).with_radial_fill("fade"))
+}
+
+test "radial alpha gradient fills a circle with a smooth symmetric falloff in one node" {
+    let doc = radial_red_doc("pad")
+    assert doc.children.len() == 1u64
+    assert doc.defs.len() == 1u64
+    let markup = doc.to_markup()
+    assert markup.contains("<radialGradient id=\"fade\"")
+    assert markup.contains("stop-opacity=\"0.6274509803921569\"")
+    assert markup.contains("fill=\"url(#fade)\"")
+    let s = render_surface(doc)?
+    let center = radial_rgb(s, 50u64, 50u64)
+    assert center.0 == 255u8 && center.1 < 20u8 && center.2 < 20u8
+    // Horizontal and vertical radii are symmetric on a circular path.
+    let left = radial_rgb(s, 30u64, 50u64)
+    let right = radial_rgb(s, 69u64, 50u64)
+    let top = radial_rgb(s, 50u64, 30u64)
+    let bottom = radial_rgb(s, 50u64, 69u64)
+    assert left == right && left == top && left == bottom
+    assert left.1 > center.1 && left.0 == 255u8
+    let near_edge = radial_rgb(s, 50u64, 15u64)
+    assert near_edge.1 > left.1 && near_edge.1 < 255u8
+    let outside = radial_rgb(s, 2u64, 2u64)
+    assert outside == (255u8, 255u8, 255u8)
+}
+
+test "radial gradient maps an ellipse through objectBoundingBox without rings or clipping" {
+    let stops: Vec<RadialStop> = Vec.new()
+    stops.push(RadialStop.new(0.0f64, Color.rgba(0u8, 90u8, 255u8, 255u8)))
+    stops.push(RadialStop.new(1.0f64, Color.rgba(0u8, 90u8, 255u8, 0u8)))
+    let g = RadialGradient.new(0.5f64, 0.5f64, 0.5f64, move stops)
+    let doc = SvgDocument.new(300u64, 100u64).background(Color.white())
+        .radial_gradient("halo", g)
+        .add(SvgNode.ellipse(150.0f64, 50.0f64, 140.0f64, 40.0f64, Color.transparent()).with_radial_fill("halo"))
+    let s = render_surface(doc)?
+    // The ellipse is much wider than tall: equal normalized radii must have equal color.
+    let wide = radial_rgb(s, 150u64 + 70u64, 50u64)
+    let tall = radial_rgb(s, 150u64, 50u64 + 20u64)
+    let d1 = if tall.1 > wide.1 { tall.1 - wide.1 } else { wide.1 - tall.1 }
+    let dr = if tall.0 > wide.0 { tall.0 - wide.0 } else { wide.0 - tall.0 }
+    assert d1 <= 4u8 && dr <= 4u8
+    let edge_x = radial_rgb(s, 285u64, 50u64)
+    let edge_y = radial_rgb(s, 150u64, 87u64)
+    assert edge_x.1 > 240u8 && edge_y.1 > 240u8
+    // Antialiased boundary blends into white rather than ending in a hard elliptical band.
+    let boundary = radial_rgb(s, 289u64, 50u64)
+    assert boundary.1 < 255u8 && boundary.1 > edge_x.1
+}
+
+test "radial gradient honors a focal point and repeated spread" {
+    let stops: Vec<RadialStop> = Vec.new()
+    stops.push(RadialStop.new(0.0f64, Color.rgba(255u8, 0u8, 0u8, 255u8)))
+    stops.push(RadialStop.new(1.0f64, Color.rgba(0u8, 0u8, 255u8, 255u8)))
+    let focal = RadialGradient.new(0.5f64, 0.5f64, 0.5f64, move stops.clone()).with_focal(0.25f64, 0.5f64, 0.0f64)
+    let centered = RadialGradient.new(0.5f64, 0.5f64, 0.5f64, move stops.clone())
+    let d1 = SvgDocument.new(100u64, 100u64).background(Color.white()).radial_gradient("f", focal)
+        .add(SvgNode.rect(0.0f64, 0.0f64, 100.0f64, 100.0f64, Color.transparent()).with_radial_fill("f"))
+    let d2 = SvgDocument.new(100u64, 100u64).background(Color.white()).radial_gradient("c", centered)
+        .add(SvgNode.rect(0.0f64, 0.0f64, 100.0f64, 100.0f64, Color.transparent()).with_radial_fill("c"))
+    let a = render_surface(d1)?
+    let b = render_surface(d2)?
+    let focal_px = radial_rgb(a, 25u64, 50u64)
+    let other_px = radial_rgb(a, 75u64, 50u64)
+    assert focal_px.0 > 250u8 && focal_px.2 < 5u8
+    assert other_px.0 < b_px_left(b)
+    // Repeated spread wraps t instead of clamping beyond r=1.
+    let rstops: Vec<RadialStop> = Vec.new()
+    rstops.push(RadialStop.new(0.0f64, Color.rgba(255u8, 0u8, 0u8, 255u8)))
+    rstops.push(RadialStop.new(1.0f64, Color.rgba(0u8, 0u8, 255u8, 255u8)))
+    let rg = RadialGradient.new(0.5f64, 0.5f64, 0.25f64, move rstops).with_spread("repeat")
+    let tdoc = SvgDocument.new(100u64, 100u64).background(Color.white()).radial_gradient("rep", rg)
+        .add(SvgNode.rect(0.0f64, 0.0f64, 100.0f64, 100.0f64, Color.transparent()).with_radial_fill("rep"))
+    let ts = render_surface(tdoc)?
+    // At x=75.5, t≈1.02 wraps to the first stop (red), not clamped to blue.
+    let wrapped_pixel = radial_rgb(ts, 75u64, 50u64)
+    let wr = wrapped_pixel.0
+    let wb = wrapped_pixel.2
+    assert wr > 240u8 && wb < 15u8
+}
+
+fn b_px_left(b: svg.Surface) -> u8 {
+    radial_rgb(b, 25u64, 50u64).0
+}
+
+
+

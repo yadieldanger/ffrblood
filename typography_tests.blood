@@ -1,0 +1,95 @@
+namespace ffrblood
+
+fn typography_near(a: f64, b: f64, eps: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= eps
+}
+
+test "GPOS PairPos format 2 and format 1 kerning adjusts measured widths" {
+    let fonts = bundled_fonts()?
+    let av_plain = fonts.measure_styled("DM Sans", "AV", 1000.0f64, 400u16, false, 0.0f64)
+    let avat = fonts.measure_styled("DM Sans", "AVATAR", 50.0f64, 400u16, false, 0.0f64)
+    let to = fonts.measure_styled("DM Sans", "To", 50.0f64, 400u16, false, 0.0f64)
+    // Raw A+V advances are 1333 units; PairPos class pair removes 97 units.
+    assert typography_near(av_plain, 1236.0f64, 0.001f64)
+    assert typography_near(avat, 173.2f64, 0.001f64)
+    // Format-1 exception P/o is -29 plus the class pair contribution checked separately.
+    let po = fonts.measure_styled("DM Sans", "Po", 1000.0f64, 400u16, false, 0.0f64)
+    let p_only = fonts.measure_styled("DM Sans", "P", 1000.0f64, 400u16, false, 0.0f64)
+    let o_only = fonts.measure_styled("DM Sans", "o", 1000.0f64, 400u16, false, 0.0f64)
+    assert p_only + o_only - po >= 29.0f64
+    assert typography_near(to, 53.2f64, 0.001f64)
+    // Monospaced faces keep fixed advances and no pair kerning.
+    assert typography_near(fonts.measure_styled("JetBrains Mono", "AVATAR", 50.0f64, 700u16, false, 0.0f64), 180.0f64, 0.001f64)
+}
+
+test "GSUB liga substitutes fi and fl before layout and advances the ligature glyph" {
+    let fonts = bundled_fonts()?
+    let shaped_fi = fonts.shape("DM Sans", "fi", 1000.0f64, 400u16, false, 0.0f64)
+    assert shaped_fi.glyphs.len() == 1u64
+    assert typography_near(shaped_fi.glyphs[0].advance, 563.0f64, 0.001f64)
+    // Without ligature the two regular glyphs would measure 340 + 240 = 580 units.
+    assert shaped_fi.width < 564.0f64
+    let shaped_fl = fonts.shape("DM Sans", "fl", 1000.0f64, 400u16, false, 0.0f64)
+    assert shaped_fl.glyphs.len() == 1u64
+    // ffl: first f stays, second f + i forms the ligature = two output glyphs.
+    let shaped_ffi = fonts.shape("DM Sans", "ffi", 50.0f64, 400u16, false, 0.0f64)
+    assert shaped_ffi.glyphs.len() == 2u64
+    let office = fonts.shape("DM Sans", "office", 50.0f64, 400u16, false, 0.0f64)
+    assert office.glyphs.len() == 5u64
+    assert typography_near(office.width, 131.8f64, 0.002f64)
+    // Bold has its own ligature glyph and width.
+    let bold_fi = fonts.shape("DM Sans", "fi", 1000.0f64, 700u16, false, 0.0f64)
+    assert bold_fi.glyphs.len() == 1u64
+    assert typography_near(bold_fi.width, 610.0f64, 0.001f64)
+}
+
+test "letter spacing uses shaped glyph boundaries instead of literal spaces" {
+    let fonts = bundled_fonts()?
+    let tight = fonts.shape("DM Sans", "AV", 50.0f64, 400u16, false, 0.0f64)
+    let spaced = fonts.shape("DM Sans", "AV", 50.0f64, 400u16, false, 2.0f64)
+    assert tight.glyphs.len() == 2u64 && spaced.glyphs.len() == 2u64
+    assert typography_near(spaced.width - tight.width, 2.0f64, 0.001f64)
+    assert typography_near(spaced.glyphs[1].x - tight.glyphs[1].x, 2.0f64, 0.001f64)
+    let regular = fonts.text_path_styled("DM Sans", "LAUNCH", 100.0f64, 100.0f64, 40.0f64, "start", 500u16, false, 6.4f64)
+    let none = fonts.text_path_styled("DM Sans", "LAUNCH", 100.0f64, 100.0f64, 40.0f64, "start", 500u16, false, 0.0f64)
+    assert regular != none && regular.starts_with("M")
+}
+
+test "per-glyph fallback crosses registered faces without breaking shaping runs" {
+    let fonts = bundled_fonts()?
+    let shaped = fonts.shape("DM Sans", "A→B", 50.0f64, 400u16, false, 0.0f64)
+    assert shaped.glyphs.len() == 3u64
+    assert shaped.glyphs[0].face_index == 0u64
+    assert shaped.glyphs[1].face_index == 3u64
+    assert shaped.glyphs[1].glyph != 0u64
+    assert shaped.glyphs[2].face_index == 0u64
+    let w = fonts.measure_styled("DM Sans", "A→B", 50.0f64, 400u16, false, 0.0f64)
+    assert w > 0.0f64
+    // Primary DM Sans has the ligature; fallback glyphs never merge with primary glyphs.
+    let mixed = fonts.shape("DM Sans", "fi→fi", 1000.0f64, 400u16, false, 0.0f64)
+    // Two ligatures plus the fallback arrow.
+    assert mixed.glyphs.len() == 3u64
+    // A fallback glyph between f and i blocks the ligature entirely.
+    let split = fonts.shape("DM Sans", "f→i", 1000.0f64, 400u16, false, 0.0f64)
+    assert split.glyphs.len() == 3u64
+    assert split.glyphs[1].face_index == 3u64
+    assert split.glyphs[0].glyph != split.glyphs[2].glyph
+}
+
+test "text lowering reads weight, italic request availability and letter spacing attributes" {
+    let fonts = bundled_fonts()?
+    let regular_doc = SvgDocument.new(220u64, 100u64).background(Color.black())
+        .add(SvgNode.text(10.0f64, 60.0f64, "LAUNCH", 40.0f64, Color.white()).with_attr("font-family", "DM Sans").with_attr("font-weight", "400").with_attr("letter-spacing", "3.2"))
+    let bold_doc = SvgDocument.new(220u64, 100u64).background(Color.black())
+        .add(SvgNode.text(10.0f64, 60.0f64, "LAUNCH", 40.0f64, Color.white()).with_attr("font-family", "DM Sans").with_attr("font-weight", "700").with_attr("letter-spacing", "3.2"))
+    let tight_doc = SvgDocument.new(220u64, 100u64).background(Color.black())
+        .add(SvgNode.text(10.0f64, 60.0f64, "LAUNCH", 40.0f64, Color.white()).with_attr("font-family", "DM Sans").with_attr("font-weight", "400").with_attr("letter-spacing", "0"))
+    let normal = render_surface_with_fonts(regular_doc, fonts)?
+    let bold = render_surface_with_fonts(bold_doc, fonts)?
+    let tight = render_surface_with_fonts(tight_doc, fonts)?
+    assert normal.pixels != bold.pixels
+    assert normal.pixels != tight.pixels
+    // Requesting italic without an italic face still selects a registered upright face.
+    assert fonts.resolve_styled("DM Sans", 700u16, true) == .Some(2u64)
+}

@@ -1,0 +1,2 @@
+// Workspace Blood: el paquete raíz ffrblood consume el fork local de svg.
+Workspace { members: [".", "vendor/svg"] }

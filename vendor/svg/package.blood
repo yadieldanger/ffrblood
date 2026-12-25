@@ -1,0 +1,8 @@
+/// Local fork of Blood's `svg` package with native SVG radial gradients (stops, spread,
+/// focal circles, gradientTransform and objectBoundingBox/userSpaceOnUse).
+Package {
+    name: "svg"
+    version: "0.1.1"
+    deps: [Dep { name: "color", source: .Blood }, Dep { name: "xml", source: .Blood }]
+    caps: []
+}

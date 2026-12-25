@@ -173,15 +173,108 @@ pub fn SvgNode.text(x: f64, y: f64, content: str, size: f64, fill: Color) -> Svg
 
 pub fn SvgNode.bold(move n: SvgNode) -> SvgNode { n.with_attr("font-weight", "700") }
 
+/// One color stop for a native radial paint. `offset` is clamped to 0..1; the color's alpha
+/// channel is emitted as `stop-opacity`, so transparent tails and multi-stop alpha ramps work.
+pub struct RadialStop {
+    pub offset: f64
+    pub color: Color
+}
+
+pub fn RadialStop.new(offset: f64, color: Color) -> RadialStop {
+    RadialStop { offset, color }
+}
+
+/// SVG radial gradient description serialized into a reusable `<defs>` entry.
+/// Coordinates are in objectBoundingBox units by default (cx/cy/r = 0.5 describes a full
+/// ellipse); call `in_user_space()` for absolute canvas units. `focal` defaults to the center.
+pub struct RadialGradient {
+    pub cx: f64
+    pub cy: f64
+    pub r: f64
+    pub fx: f64
+    pub fy: f64
+    pub fr: f64
+    pub stops: Vec<RadialStop>
+    pub spread: str
+    pub units: str
+    pub transform: Option<Transform>
+}
+
+pub fn RadialGradient.new(cx: f64, cy: f64, r: f64, move stops: Vec<RadialStop>) -> RadialGradient {
+    RadialGradient {
+        cx, cy, r, fx: cx, fy: cy, fr: 0.0f64, stops, spread: "pad".clone(),
+        units: "objectBoundingBox".clone(), transform: .None,
+    }
+}
+
+pub fn RadialGradient.with_focal(move g: RadialGradient, fx: f64, fy: f64, fr: f64) -> RadialGradient {
+    g.fx = fx; g.fy = fy; g.fr = fr; g
+}
+
+pub fn RadialGradient.with_spread(move g: RadialGradient, spread: str) -> RadialGradient {
+    g.spread = spread.clone(); g
+}
+
+pub fn RadialGradient.in_user_space(move g: RadialGradient) -> RadialGradient {
+    g.units = "userSpaceOnUse".clone(); g
+}
+
+pub fn RadialGradient.with_transform(move g: RadialGradient, transform: Transform) -> RadialGradient {
+    g.transform = .Some(transform); g
+}
+
+fn radial_gradient_node(id: str, g: RadialGradient) -> SvgNode {
+    let node = SvgNode.new("radialGradient")
+        .with_attr("id", id)
+        .with_attr("cx", fmt_f64(g.cx)).with_attr("cy", fmt_f64(g.cy)).with_attr("r", fmt_f64(g.r))
+        .with_attr("fx", fmt_f64(g.fx)).with_attr("fy", fmt_f64(g.fy)).with_attr("fr", fmt_f64(g.fr))
+        .with_attr("gradientUnits", g.units).with_attr("spreadMethod", g.spread)
+    if g.transform is .Some(t) { node = node.with_attr("gradientTransform", t.to_svg_string()) }
+    let offset_floor = 0.0f64
+    for s in g.stops {
+        let off = if s.offset.is_nan() { 0.0f64 } else if s.offset < offset_floor { offset_floor } else if s.offset > 1.0f64 { 1.0f64 } else { s.offset }
+        let hex = "#"
+        let digits = "0123456789abcdef"
+        for v in [s.color.r, s.color.g, s.color.b] {
+            let hi = (v >> 4u8) & 15u8
+            let lo = v & 15u8
+            hex.push_char(std.text.Char(digits.byte(hi.to_u64()).to_u32()))
+            hex.push_char(std.text.Char(digits.byte(lo.to_u64()).to_u32()))
+        }
+        let opacity = s.color.a.to_f64() / 255.0f64
+        let stop = SvgNode.new("stop").with_attr("offset", fmt_f64(off)).with_attr("stop-color", hex).with_attr("stop-opacity", fmt_f64(opacity))
+        node.children.push(stop)
+    }
+    node
+}
+
 pub struct SvgDocument {
     pub width: u64
     pub height: u64
     pub background: Option<Color>
+    pub defs: Vec<SvgNode>
     pub children: Vec<SvgNode>
 }
 
 pub fn SvgDocument.new(width: u64, height: u64) -> SvgDocument {
-    SvgDocument { width, height, background: .None, children: Vec.new() }
+    SvgDocument { width, height, background: .None, defs: Vec.new(), children: Vec.new() }
+}
+
+/// Register one named radial gradient. Paint a shape with `node.with_radial_fill(id)`.
+pub fn SvgDocument.radial_gradient(move doc: SvgDocument, id: str, gradient: RadialGradient) -> SvgDocument {
+    doc.defs.push(radial_gradient_node(id, gradient))
+    doc
+}
+
+/// Register a radial gradient and return its generated definition id `rad_<serial>`.
+pub fn SvgDocument.add_radial_gradient(move doc: SvgDocument, gradient: RadialGradient) -> (SvgDocument, str) {
+    let id = "rad_${doc.defs.len()}"
+    doc.defs.push(radial_gradient_node(id.clone(), gradient))
+    (doc, id)
+}
+
+pub fn SvgNode.with_radial_fill(move n: SvgNode, id: str) -> SvgNode {
+    n.with_attr("fill", "url(#${id})")
 }
 
 pub fn SvgDocument.background(move doc: SvgDocument, color: Color) -> SvgDocument {
@@ -240,6 +333,11 @@ pub fn SvgDocument.to_markup(doc: SvgDocument) -> str {
         let base = SvgNode.rect(0.0f64, 0.0f64, doc.width.to_f64(), doc.height.to_f64(), bg)
         base.serialize_into(mut out)
     }
+    if !doc.defs.is_empty() {
+        out.push("<defs>")
+        for d in doc.defs { d.serialize_into(mut out) }
+        out.push("</defs>")
+    }
     for c in doc.children { c.serialize_into(mut out) }
     out.push("</svg>")
     out
@@ -284,6 +382,11 @@ pub fn SvgDocument.to_raster_xml(doc: SvgDocument) -> str {
     if doc.background is .Some(bg) {
         let base = SvgNode.rect(0.0f64, 0.0f64, doc.width.to_f64(), doc.height.to_f64(), bg)
         base.serialize_raster(mut out)
+    }
+    if !doc.defs.is_empty() {
+        out.push("<defs>")
+        for d in doc.defs { d.serialize_raster(mut out) }
+        out.push("</defs>")
     }
     for c in doc.children { c.serialize_raster(mut out) }
     out.push("</svg>")

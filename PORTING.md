@@ -44,14 +44,14 @@ the included vectors cover the documented frame conversion, names, offsets and r
 | Upstream | Blood file | Status | Notes |
 |---|---|---|---|
 | `svgr!` SVG tree -> markup | `markup.blood` | Done (native API) | Generic tree rather than compile-time typed SVG DOM. |
-| CPU tiny-skia vector renderer | `raster.blood` + upstream Blood `svg` package | Partial | Geometry is rasterized by the pure-Blood `svg` package. Missing features are listed below. |
+| CPU tiny-skia vector renderer | `raster.blood` + vendored `vendor/svg` fork | Partial | Geometry is rasterized by the pure-Blood `svg` package fork wired through `package.blood` Dep `.Path { path: "vendor/svg" }` and `workspace.blood`; radial gradients are supported. Missing features are listed below. |
 | PNG output | `raster.blood` + upstream Blood `image` package | Done | In-process RGB8/RGBA8 PNG through `image.png_encode`. |
 | MP4/H.264 encoder + muxer | `video.blood` + FFmpeg process | External tool | Blood renders raw straight RGBA8; FFmpeg only encodes/muxes. No other video codec or audio mux path is wrapped yet. |
-| Text/font loading, outlines, measurement | `truetype.blood`, `embedded_fonts.blood`, `raster.blood` | Partial | Pure-Blood sfnt parser: Unicode cmap format 4 (BMP), hmtx advances, simple and XY/affine composite contours, quadratic SVG paths. Bundled DM Sans Medium + JetBrains Mono Regular. Single-line horizontal text only; no kerning/GPOS, GSUB/ligatures, complex shaping/bidi, hinting, wrapping, spans or synthetic weight/italic. Point-matched composite components skipped. |
+| Text/font loading, outlines, measurement | `truetype.blood`, `embedded_fonts.blood`, `raster.blood` | Partial | Pure-Blood sfnt parser: Unicode cmap format 4 (BMP), hmtx advances, simple and XY/affine composite contours, quadratic SVG paths. Bundled six SIL OFL 1.1 TTFs in `assets/fonts/`: DM Sans Regular/Medium/Bold and JetBrains Mono Regular/Medium/Bold, embedded as hex in `embedded_fonts.blood` (`bundled_font_bytes(i)` and `bundled_fonts()`). Implements GSUB `liga` ligature substitution, GPOS PairPos format 1 + format 2 class kerning, per-glyph fallback across registered faces (ligatures never cross a fallback boundary), letter spacing, style selection via `FontRegistry.resolve_styled(weight, italic)`, and font-weight/font-style/letter-spacing reading in SVG `<text>` lowering. Still missing: complex shaping (Arabic/Indic/RTL), mark positioning, bidi, vertical text, GPOS marks, wrapping, spans, synthetic weight/italic, hinting and fvar axes. Point-matched composite components skipped. Public API additions: `shape`, `measure_styled`, `text_path_styled`, `resolve_styled`, `alias_at`, `ShapedText`, `ShapedGlyph`. |
 | Text rasterization | `raster.blood` + upstream Blood `svg` | Done | `<text>` lowered to filled quadratic SVG paths and anti-aliased by `svg.render` in-process. Supports baseline/anchor, RGBA fill, opacity, fill-opacity, transforms, stroke passthrough. Legacy `render_surface_bitmap` remains an explicit 8x8 monospaced fallback (`font-size/12` cell, advance 8*cell); it is not used when vector fonts load. |
 | Styled HTML/CSS inside SVG | - | Not started | Upstream supports a larger HTML/CSS authoring surface. |
 | SVG output for browser inspection | `markup.blood` | Done | `to_markup()` emits original `<text>` content and attrs for browser preview (browser fonts may differ). Native raster uses the embedded vector fonts; `FontFace.text_path` exposes the same outlines for custom SVG. |
-| Geom raster limits inherited from Blood `svg` | - | Known boundary | No radial gradients, dash arrays/offsets, clip paths, masks, patterns, filters, CSS stylesheets, native fonts/text, markers or raster images inside SVG. Supported: paths, basic shapes, transforms, fills/strokes, linear gradients, opacity and use/defs. |
+| Geom raster limits inherited from Blood `svg` | `vendor/svg`, `markup.blood` | Known boundary | Radial gradients are supported: `vendor/svg/gradient.blood` handles cx/cy/r, focal fx/fy/fr, spreadMethod pad/reflect/repeat, gradientTransform, objectBoundingBox and userSpaceOnUse; ffrblood exposes `RadialStop`, `RadialGradient`, `SvgDocument.radial_gradient`, `add_radial_gradient`, `SvgNode.with_radial_fill`, serialized into `<defs>`. Still missing: dash arrays/offsets, clip paths, masks, patterns, filters, CSS stylesheets, native fonts/text, markers or raster images inside SVG. Supported: paths, basic shapes, transforms, fills/strokes, linear and radial gradients, opacity and use/defs. |
 | Pixel-exact tiny-skia parity (anti-aliasing, gamma, premultiply rounding) | - | Not claimed | The port uses Blood `svg`'s own analytic AA. Rendering is deterministic native output, not a bit-for-bit tiny-skia clone. |
 
 ## Upstream workspace surfaces not yet ported
@@ -64,10 +64,11 @@ These modules/crates are real parts of upstream and are **not** silently claimed
   probing (`FromAudio`, `FromVideo`).
 - Captions component and modes (Highlight, Word, Reveal, Karaoke), caption clock/layout/style.
 - `webvtt-parser` crate. Blood does not yet expose a WebVTT parser here.
-- Rich font parity beyond the core: GPOS kerning, GSUB ligatures/shaping, RTL/bidi, mark
-  positioning, variable/color/bitmap-only fonts, Type1/CFF/WOFF containers, hinting instructions,
-  line wrapping/fitting, ellipsis, spans, captions layout and weight/italic synthesis. The two
-  bundled TrueType faces render with their native regular outlines only.
+- Rich font parity beyond the core: complex shaping (Arabic/Indic/RTL), bidi, vertical text,
+  mark positioning/GPOS marks, variable/color/bitmap-only fonts, Type1/CFF/WOFF containers,
+  hinting instructions, line wrapping/fitting, ellipsis, spans, captions layout and synthetic
+  weight/italic. The six bundled TrueType faces cover regular/medium/bold weights selected from
+  registered faces, without synthetic styling.
 - Lottie import, shaders, 3D transforms, motion blur, particle/special effects, diagnostics UI.
 - GPU Skia renderer, FFmpeg-backed renderer orchestration, Media Foundation/media provider,
   image/video decoding, audio muxing.
@@ -96,7 +97,7 @@ These modules/crates are real parts of upstream and are **not** silently claimed
 | `TimelineIndex::resolve_range` | `TimelineIndex.resolve_range(spec)` |
 | SVG macro markup | `SvgDocument.new(w,h).add(SvgNode...)` |
 | Embed font bytes / register family | `bundled_fonts()?`, `FontRegistry.new().add("Alias", move ttf_bytes)?` |
-| Measure / fit single-line text | `FontRegistry.measure(registry, family, text, px)`, `text_path(...)` |
+| Measure / fit single-line text | `FontRegistry.measure(registry, family, text, px)`, `text_path(...)`; styled: `shape(...)`, `measure_styled(...)`, `text_path_styled(...)`, `resolve_styled(...)` |
 
 ## Build and runtime evidence
 
@@ -106,11 +107,15 @@ are intentionally excluded from the published Git package. All final artifacts c
 rebuilt vector-enabled `ffrblood` 0.2.0 binary:
 
 - `blood check`: `ok: check`.
-- `blood test`: `picked=22 passed=22 failed=0 skipped=0 refused=0`. Coverage includes numeric
-  edge vectors, track/runtime semantics, timeline resolution, XML escaping, geometry pixels,
-  vector text coverage/antialiasing/anchor positioning, clipped long lines, legacy bitmap
-  fallback, font registry lookup, bundled-font decoding, composite accented glyphs, RGB8 PNG,
-  RGBA8 PNG with partial alpha, and a small full hello-world frame.
+- `blood test`: currently `listed=0 picked=31 executed=4 passed=31 failed=0 cached=27`.
+  Coverage includes numeric edge vectors, track/runtime semantics, timeline resolution, XML
+  escaping, geometry pixels, radial gradient raster behavior (`radial_tests.blood`: smooth alpha
+  falloff, objectBoundingBox ellipse mapping, focal point and repeated spread), GPOS PairPos
+  format 1/2 kerning, GSUB `liga` ligatures, letter spacing, per-glyph cross-face fallback and
+  SVG `<text>` style lowering (`typography_tests.blood`), vector text
+  coverage/antialiasing/anchor positioning, clipped long lines, legacy bitmap fallback, font
+  registry lookup, bundled-font decoding/composite accented glyphs, RGB8 PNG, RGBA8 PNG with
+  partial alpha, and a small full hello-world frame.
 - `blood build`: `ok: built ffrblood.main -> ffrblood.exe` (final `ffrblood` 0.2.0 binary
   **2,453,504 bytes**, release build, timestamp 24 Dec 2026 16:42:49). The embedded vector fonts
   add about 399 KB over the earlier 2,054,656-byte bitmap-only binary.
@@ -123,10 +128,11 @@ rebuilt vector-enabled `ffrblood` 0.2.0 binary:
   fields for Blood's borrow checker; the rest is inside pinned `svg`/`image` packages plus their
   dependency types.
 - **Font parser differential:** the local `out/font-parity.txt` records a development-only comparison
-  against independent **fontTools 4.68.0**. It decoded both final font files in pure Blood and
-  fontTools decomposed the same binaries. All **65,536 BMP cmap lookups per font** (131,072
-  total), all **1,592 horizontal advances**, all **1,592 glyphs / 3,291 contours / 42,571
-  on/off-curve points** matched with **zero mismatches**. The set includes 978 simple glyphs,
+  against independent **fontTools 4.68.0** on the earlier two bundled faces (DM Sans Medium +
+  JetBrains Mono Regular). It decoded both font files in pure Blood and fontTools decomposed the
+  same binaries. All **65,536 BMP cmap lookups per font** (131,072 total), all **1,592
+  horizontal advances**, all **1,592 glyphs / 3,291 contours / 42,571 on/off-curve points**
+  matched with **zero mismatches**. The set includes 978 simple glyphs,
   606 composites and 8 empty glyphs. This validates the native sfnt/cmap/hmtx/glyf parser and
   composite decomposition; fontTools is not a build or runtime dependency.
 - CLI `still`: four in-process stills together took 0.970 s wall time, no external process.

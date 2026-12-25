@@ -22,19 +22,23 @@ workspace has been ported. See [`PORTING.md`](PORTING.md) for the module-by-modu
 | `easing.blood` | `Easing`, cubic-bezier presets and inversion, damped springs, `Runtime` |
 | `animation.blood` | `Frame`, `Keyframe<T>`, gap-filled `Track<T>`, typed evaluators, one-shot runtime helpers |
 | `transform.blood` | `Transform`, `Rotate`, `Scale`, SVG transform strings, affine `Matrix`, interpolation |
-| `markup.blood` | Recursive `SvgNode` / `SvgDocument` builders, XML escaping, SVG serializer |
+| `markup.blood` | Recursive `SvgNode` / `SvgDocument` builders, XML escaping, SVG serializer, native radial gradients (`RadialStop`, `RadialGradient`) serialized into `<defs>` |
 | `font8x8.blood` | Embedded public-domain 8x8 bitmap glyph table, retained only for explicit legacy fallback rendering |
-| `truetype.blood` | Pure-Blood sfnt/TrueType parser: format-4 `cmap`, `hmtx` advances, simple contours, composite XY/transform components, quadratic SVG path emission, `FontRegistry` |
-| `embedded_fonts.blood` | Hex-embedded OFL fonts: DM Sans Medium and JetBrains Mono Regular, decoded in memory by `bundled_fonts()` |
-| `raster.blood` | Pure-Blood `svg` rasterization of geometry **and vector TrueType text**, PNG encoding through `image`; legacy bitmap fallback |
+| `truetype.blood` | Pure-Blood sfnt/TrueType parser: format-4 `cmap`, `hmtx` advances, simple contours, composite XY/transform components, quadratic SVG path emission, GSUB `liga` ligatures, GPOS kerning, per-glyph fallback, styled `FontRegistry` shaping |
+| `embedded_fonts.blood` | Hex-embedded OFL fonts: six faces (DM Sans Regular/Medium/Bold and JetBrains Mono Regular/Medium/Bold), decoded in memory by `bundled_fonts()` |
+| `raster.blood` | Pure-Blood `svg` rasterization of geometry **and vector TrueType text** (honors `font-weight`, `font-style`, `letter-spacing`), PNG encoding through `image`; legacy bitmap fallback |
 | `video.blood` | Streaming raw RGBA into an FFmpeg child process for H.264 MP4 |
 | `demo.blood` | Upstream `examples/hello-world` rebuilt as a resolution-independent `HelloWorld` scene |
 | `main.blood` | `ffrblood` CLI: `render`, `still`, `info`, `help` |
-| `*_tests.blood` | Native Blood conformance and integration tests |
-| `assets/fonts/` | Original TTF binaries and SIL OFL 1.1 license texts for both embedded fonts |
+| `workspace.blood` | Workspace file wiring the local `vendor/svg` fork into the build |
+| `vendor/svg/` | Local fork of the Blood `svg` package with native radial gradient rasterization |
+| `*_tests.blood` | Native Blood conformance and integration tests, including `radial_tests.blood` and `typography_tests.blood` |
+| `assets/fonts/` | Original TTF binaries and SIL OFL 1.1 license texts for all six embedded faces |
 
-Dependencies are upstream Blood packages pinned by `package.lock`: `svg` (with transitive `color`
-and `xml`) and `image` (revision `0d07ddcf89721ce27cff19f8a346029fc0f28937`).
+Dependencies: `svg` comes from the local vendored fork at `vendor/svg` (wired through
+`workspace.blood` and `package.blood`), which is upstream Blood `svg` plus native radial gradient
+support. `color`, `xml` and `image` remain pinned upstream Blood packages in `package.lock`
+(`image` revision `0d07ddcf89721ce27cff19f8a346029fc0f28937`).
 
 ## Requirements
 
@@ -96,8 +100,8 @@ blood pkg why ffrblood
 ```
 
 The running Blood `0.0.22` toolchain was used to verify this consumer flow. The package declares
-`image` and `svg` as `.Blood` dependencies; Blood resolves them from its own release repository
-using `package.lock`. No font download or system font lookup is needed.
+`image` as a pinned `.Blood` dependency and `svg` as a `.Path` dependency on the local
+`vendor/svg` fork. No font download or system font lookup is needed.
 
 There are no imports inside the package: every top-level file is in namespace `ffrblood`, so its
 public definitions are directly available there. In a consumer package, depend on this Git package
@@ -152,7 +156,7 @@ Vec<u8> fails { image.Error }`, `surface_to_bmp(surface) -> Vec<u8>`, `spawn_mp4
 ### Vector text and fonts
 
 ```blood
-let fonts = bundled_fonts()?                    // parses both fonts once; no filesystem needed
+let fonts = bundled_fonts()?                    // parses all six faces once; no filesystem needed
 let width: f64 = fonts.measure("DM Sans", "Hello world", 150.0f64)
 let outline: str = fonts.text_path("JetBrains Mono", "frame 60", 1450.0f64, 440.0f64, 74.0f64, "end")
 
@@ -164,20 +168,33 @@ let doc = SvgDocument.new(1920u64, 1080u64).background(Color.white())
 let still = render_surface_with_fonts(doc, fonts)?  // reuse `fonts` for every frame
 ```
 
-`bundled_fonts() -> Result<FontRegistry, FontError>` exposes the two fonts shipped with the
-canonical example, indexed again by `font-family`. `FontRegistry.add(registry, alias, bytes)`
+`bundled_fonts() -> Result<FontRegistry, FontError>` registers all six embedded faces under two
+aliases: "DM Sans" (Regular, Medium, Bold at face indices 0, 1, 2) and "JetBrains Mono"
+(Regular, Medium, Bold at face indices 3, 4, 5). `FontRegistry.add(registry, alias, bytes)`
 parses arbitrary raw TrueType bytes (`Vec<u8>`) and returns a new registry. `find` is exact
 ASCII-case-insensitive matching; `resolve` maps unknown monospaced names (`monospace`,
-`Courier New`, `Consolas`) to the first alias containing "mono", otherwise to the first face.
+`Courier New`, `Consolas`) to the first alias containing "mono", otherwise to the first face;
+`alias_at(index)` returns the alias registered for a face index.
+
+`FontRegistry.resolve_styled(family, weight, italic)` picks the nearest weight
+(400 -> Regular, 500 -> Medium, 700 -> Bold); requesting italic without an italic face still
+returns the best upright face. `shape(family, text, font_size, weight, italic, letter_spacing)`
+produces shaped glyph runs with GSUB `liga` ligatures (e.g. `fi`, `fl`, `ffi` in DM Sans), GPOS
+kerning (PairPos formats 1 and 2), per-glyph fallback across registered faces when the primary
+face lacks a codepoint (ligature runs never merge across a fallback face boundary), and
+letter-spacing. `measure_styled` returns the shaped advance width, and `text_path_styled` emits
+the shaped absolute quadratic path.
+
 `FontFace` accessors: `units_per_em`, `glyph_count`, `ascent`, `descent`, `line_gap`,
 `glyph_index(cp)`, `advance_units(gid)`, `advance_px`, `glyph_contours`, `glyph_path`,
-`measure`, `text_path`. All parsing, outline extraction and placement are pure Blood.
+`measure`, `text_path`, plus `substitute_ligatures` and `kerning_units`. All parsing, outline
+extraction, shaping and placement are pure Blood.
 
-Font bytes and outlines come from the same two TTF files used in upstream's hello-world
-`media/`: DM Sans Medium (ascent 992, descent -310 design units) and JetBrains Mono Regular
-(ascent 1020, descent -300). Both are SIL Open Font License 1.1; license texts are shipped in
-`assets/fonts/`. The binaries are embedded as hex constants so rendering is self-contained and
-deterministic, and `assets/fonts/` keeps the original files for audit.
+Font bytes and outlines come from the TTF files in `assets/fonts/`: DM Sans Regular/Medium/Bold
+(Medium: ascent 992, descent -310 design units) and JetBrains Mono Regular/Medium/Bold
+(Regular: ascent 1020, descent -300). All six are SIL Open Font License 1.1; license texts are
+shipped in `assets/fonts/`. The binaries are embedded as hex constants so rendering is
+self-contained and deterministic, and `assets/fonts/` keeps the original files for audit.
 
 The reference film:
 
@@ -190,16 +207,20 @@ let doc = film.frame(frame, 640u64, 360u64)
 ## Rendering pipeline
 
 1. Blood animation code produces geometry with `SvgNode` / `SvgDocument`, including `<text>`.
-2. `render_surface_with_fonts` lowers each `<text>` node to a filled SVG `<path>`: Unicode
-   scalars map to glyph IDs through the font's cmap format 4, advances come from `hmtx`, and
-   TrueType quadratic contours become absolute `M/L/Q/Z` commands. Baseline `y`, `font-size`,
-   `text-anchor` (`start`/`middle`/`end`), RGBA fill, `opacity`, `fill-opacity`, `transform`,
-   stroke passthrough and `fill-rule` are honored. Nested groups are lowered recursively.
-3. `svg.render` from the upstream pure-Blood `svg` package rasterizes those outlines together
-   with rects, circles, paths, transforms, gradients and strokes. It computes coverage and
-   emits straight RGBA8, so vector text gets analytic anti-aliasing rather than upscaled cells.
-   The CLI builds `bundled_fonts()` once and reuses it for every frame. The whole pipeline is
-   in-process and needs no OS font lookup, FreeType, HarfBuzz, or font files at runtime.
+2. `render_surface_with_fonts` lowers each `<text>` node to a filled SVG `<path>`: the styled
+   shaper selects a face from `font-weight`/`font-style`, maps Unicode scalars through the
+   font's cmap format 4 (falling back per glyph across registered faces), applies GSUB `liga`
+   ligatures and GPOS `kern` pair kerning, adds `hmtx` advances plus `letter-spacing`, and
+   converts TrueType quadratic contours into absolute `M/L/Q/Z` commands. Baseline `y`,
+   `font-size`, `text-anchor` (`start`/`middle`/`end`), RGBA fill, `opacity`, `fill-opacity`,
+   `transform`, stroke passthrough and `fill-rule` are honored. Nested groups are lowered
+   recursively.
+3. `svg.render` from the vendored `vendor/svg` fork rasterizes those outlines together
+   with rects, circles, paths, transforms, linear gradients, native radial gradients and
+   strokes. It computes coverage and emits straight RGBA8, so vector text gets analytic
+   anti-aliasing rather than upscaled cells. The CLI builds `bundled_fonts()` once and reuses
+   it for every frame. The whole pipeline is in-process and needs no OS font lookup,
+   FreeType, HarfBuzz, or font files at runtime.
 4. Stills become an in-memory 32-bit BI_BITFIELDS BMP accepted by upstream Blood `image.decode`,
    then `image.png_encode` compresses the surface. (`image.Image` fields are private, so this
    pure-Blood bridge avoids constructing one directly.) RGB8 is emitted when opaque; RGBA8 with
@@ -214,10 +235,14 @@ the embedded vector fonts fail to parse. `SvgNode.text` now defaults to `font-fa
 ### Typography coverage and limits
 
 - Supported: single-line horizontal text; BMP Unicode scalars covered by the font's cmap;
-  kerning is **not** applied (GPOS/kern are ignored); no ligatures/GSUB, complex shaping (Arabic,
-  Indic, RTL reordering), combining-mark positioning, bidi, vertical text, Weight/Width/Italic
-  variation or synthesis. `font-weight` and `font-style` are emitted in markup but do not
-  select or synthesize a face inside `FontRegistry`; register/choose the desired font file.
+  GSUB `liga` ligature substitution, GPOS kerning (PairPos formats 1 and 2), per-glyph
+  fallback across registered faces, letter-spacing, and weight/style face selection through
+  `resolve_styled` (400/500/700 nearest weight; italic requests without an italic face return
+  the best upright face). `font-weight`, `font-style` and `letter-spacing` on `<text>` nodes
+  are honored by raster text lowering.
+- Not ported: complex shaping (Arabic, Indic, RTL reordering), combining-mark positioning,
+  bidi, vertical text, letter-spacing-aware wrapping/line breaking, span runs, italic
+  synthesis, hinting, and weight-variation (fvar) axes.
 - TrueType outlines support simple contours, composites with XY offsets and affine scale /
   x-y-scale / 2x2 components, and consecutive off-curve implied points. Components attached
   by point matching or compound point indices are skipped because their anchor placement is
@@ -229,9 +254,15 @@ the embedded vector fonts fail to parse. `SvgNode.text` now defaults to `font-fa
 - Layout convenience for wrapping, fitting, ellipsis, span runs, rich inline markup and
   captions remains unported. `text_path` produces an absolute path per line; `to_markup()`
   still emits original `<text>` elements for browsers, which may substitute their own fonts.
-- Raster limits inherited from Blood `svg`: max 32768 px per side, 256 MiB RGBA cap; no radial
-  gradients, dash arrays, clip paths, masks, patterns, filters, CSS stylesheets or SVG images.
-  Anti-aliasing is Blood `svg`'s analytic CPU coverage, not bit-for-bit tiny-skia parity.
+- Native radial gradients: `RadialStop`, `RadialGradient` (`new`, `with_focal`, `with_spread`,
+  `in_user_space`, `with_transform`), `SvgDocument.radial_gradient(id, gradient)`,
+  `SvgDocument.add_radial_gradient`, and `SvgNode.with_radial_fill(id)`. They serialize into
+  `<defs>` in both `to_markup()` and `to_raster_xml()`.
+- Raster limits inherited from the vendored `svg` fork: max 32768 px per side, 256 MiB RGBA
+  cap; no dash arrays, clip paths, masks, patterns, filters, CSS stylesheets or SVG images.
+  The vendored fork rasterizes radial gradients (pad/spread modes, focal point,
+  `gradientTransform`); linear gradients, paths, shapes, strokes, transforms and opacity
+  remain. Anti-aliasing is analytic CPU coverage, not bit-for-bit tiny-skia parity.
 
 ## Verification
 
@@ -246,8 +277,10 @@ blood lint
 Tests cover upstream numeric vectors and boundary cases for colors, frame rounding, transforms,
 Bezier curves, spring/tween gaps, duration/timeline resolution, XML escaping, real pixel output
 through the rasterizer, vector glyph coverage/anchors and legacy bitmap fallback, font registry
-and composite-glyph decoding, PNG signatures, and the CLI demo's tracks. Counts and generated
-video evidence are recorded in [`PORTING.md`](PORTING.md).
+and composite-glyph decoding, radial gradients and their rasterization (`radial_tests.blood`),
+shaping/kerning/ligatures/fallback/letter-spacing (`typography_tests.blood`), PNG signatures,
+and the CLI demo's tracks. Counts and generated video evidence are recorded in
+[`PORTING.md`](PORTING.md).
 
 `blood-lint.json` allows only `unwired_export`. That rule is advisory noise for a library whose
 public API is exercised by tests rather than by the demo binary's call graph. `blood lint` exits 0;
@@ -264,11 +297,13 @@ Upstream `svg`/`image` packages contribute their own advisory findings to the sa
 - `Color.from_u32` replaces upstream's const `hex_num`. Malformed hex strings return opaque black
   instead of panicking on a bad nibble.
 - `Color.to_svg_string()` is the port's name for upstream's `Display` output used in SVG attrs.
-- Text now renders real embedded vector outlines from DM Sans Medium and JetBrains Mono
-  Regular (the same fonts as upstream's hello-world media), through pure-Blood parsing and
-  the pure-Blood `svg` rasterizer. Text is no longer limited to the old 8x8 bitmap fallback.
-  Remaining typographic differences are explicit: no kerning/GPOS, ligatures/GSUB, complex
-  shaping, hinting, wrapping, or weight/style synthesis; see the typography limits above.
+- Text renders real embedded vector outlines from the six bundled faces (DM Sans and
+  JetBrains Mono in Regular/Medium/Bold), through pure-Blood parsing and the pure-Blood `svg`
+  rasterizer. Text is no longer limited to the old 8x8 bitmap fallback. Kerning and `liga`
+  ligature GSUB/GPOS are applied. Remaining typographic differences are explicit: no complex
+  shaping (Arabic/Indic/RTL reordering), combining-mark positioning, bidi, vertical text,
+  letter-spacing-aware wrapping/line breaking, span runs, italic synthesis, hinting, or
+  weight-variation (fvar) axes; see the typography limits above.
 - `fontTools` differential evidence for both fonts is recorded in the local `out/font-parity.txt`
   (generated during validation, not part of the published package):
   every cmap-format-4 lookup, advance, decoded contour point and on/off flag matched.
@@ -276,6 +311,6 @@ Upstream `svg`/`image` packages contribute their own advisory findings to the sa
 ## License
 
 The Blood port is MIT-licensed; see [`LICENSE`](LICENSE), which retains the upstream fframes
-copyright notice. The bundled DM Sans and JetBrains Mono fonts remain under SIL Open Font
+copyright notice. The bundled DM Sans and JetBrains Mono faces remain under SIL Open Font
 License 1.1; their original TTF files and license texts are in `assets/fonts/`. The optional
 legacy 8x8 bitmap table is public domain.
